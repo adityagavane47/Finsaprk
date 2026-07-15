@@ -1,96 +1,49 @@
-# ============================================================
-# Sentinel Galaxy — .gitignore
-# Covers: Python, Node/React, Solidity/Hardhat, Docker, IDE
-# ============================================================
+# ── Secrets & Env ─────────────────────────────
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
 
-# ── Python ──────────────────────────────────────────────────
+# ── Python ────────────────────────────────────
 __pycache__/
 *.py[cod]
 *.pyo
-*.pyd
-*.so
-*.egg
 *.egg-info/
+.eggs/
 dist/
 build/
-*.manifest
-*.spec
-.Python
-env/
-venv/
 .venv/
-ENV/
-.env
-pip-log.txt
-pip-delete-this-directory.txt
-.tox/
-.coverage
-.coverage.*
-.cache
-nosetests.xml
-coverage.xml
-*.cover
-htmlcov/
-.pytest_cache/
-.mypy_cache/
-.ruff_cache/
-celerybeat-schedule
-celerybeat.pid
+venv/
+env/
+*.log
 
-# ── Node / React / Vite ─────────────────────────────────────
+# ── ML Weights ────────────────────────────────
+backend/core/weights/*.pkl
+
+# ── ZK Artifacts (large / private) ───────────
+zk/ceremony/
+zk/*.zkey
+zk/*.ptau
+zk/circuits/*_js/
+zk/circuits/*.r1cs
+zk/circuits/*.sym
+zk/circuits/*.wtns
+
+# ── Node / Frontend ───────────────────────────
 node_modules/
-dist/
-.next/
-out/
-.nuxt/
-.vuepress/dist
-.cache/
-.parcel-cache/
-npm-debug.log*
-yarn-debug.log*
-yarn-error.log*
-pnpm-debug.log*
-.pnp.*
-.yarn/cache
-.yarn/unplugged
-.yarn/build-state.yml
-.yarn/install-state.gz
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.tsbuildinfo
 
-# ── Solidity / Hardhat / Foundry ────────────────────────────
-artifacts/
-cache/
-typechain-types/
-coverage/
-coverage.json
-deployments/
-.openzeppelin/
-out/
-broadcast/
-*.abi
-*.bin
-
-# ── Environment & Secrets ───────────────────────────────────
-.env
-.env.*
-!.env.example
-*.pem
-*.key
-*.p12
-*.crt
-secrets/
-
-# ── IDE & OS ────────────────────────────────────────────────
-.vscode/
-.idea/
-*.suo
-*.ntvs*
-*.njsproj
-*.sln
-*.sw?
+# ── OS ────────────────────────────────────────
 .DS_Store
 Thumbs.db
 desktop.ini
 
-# ── Docker ──────────────────────────────────────────────────
-*.log
-docker-compose.override.yml
+# ── IDE ───────────────────────────────────────
+.idea/
+.vscode/settings.json
+*.suo
+*.user

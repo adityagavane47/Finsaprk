@@ -1,14 +1,15 @@
 """
-backend/core/ml_engine.py — Third Eye ML Anomaly Detection Engine
+backend/core/ml_engine.py — QSTE ML Anomaly Detection Engine
 
-Isolation Forest + real async graph feature extraction from Neo4j.
+Combines original Isolation Forest with graph-topology features
+from the correlated SOC-Financial Neo4j graph.
 
 Composite Risk Formula:
-    R = 0.30*IF + 0.25*CYCLE + 0.15*BETWEEN + 0.15*CROSS + 0.10*VEL + 0.05*TIME
+  R = 0.25*IF + 0.20*MALICIOUS_IP + 0.15*AUTH_VEL + 0.15*LATENCY
+    + 0.10*PATH_DEGREE + 0.08*GEO_HOP + 0.07*TOR_FLAG
 """
 
 import logging
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -17,29 +18,34 @@ import joblib
 import numpy as np
 from sklearn.ensemble import IsolationForest
 
-logger = logging.getLogger("Third Eye.ml_engine")
+logger = logging.getLogger("qste.ml_engine")
 
 WEIGHTS_PATH = Path(__file__).parent / "weights" / "isolation_forest.pkl"
 
-# ── Feature Schema ───────────────────────────────────────────────────
+# ── Original wallet feature schema (kept for Galaxy3D backward compat) ──
 FEATURE_NAMES = [
-    "tx_count_24h",
-    "avg_gas_multiple",
-    "unique_contracts",
-    "flash_loan_flag",
-    "reentrancy_depth",
-    "value_concentration",   # Gini-like
-    "cycle_score",
-    "betweenness_score",
-    "cross_protocol_flag",
-    "velocity_score",
+    "tx_count_24h", "avg_gas_multiple", "unique_contracts",
+    "flash_loan_flag", "reentrancy_depth", "value_concentration",
+    "cycle_score", "betweenness_score", "cross_protocol_flag", "velocity_score",
+]
+
+# ── New banking / SOC graph-topology features ────────────────────────────
+GRAPH_FEATURE_NAMES = [
+    "malicious_ip_count",
+    "failed_auth_velocity",
+    "geo_hop_count",
+    "session_to_tx_latency",
+    "path_degree",
+    "ip_threat_intel_score",
+    "tx_amount_deviation",
+    "off_hours_flag",
+    "tor_vpn_flag",
+    "mule_account_proximity",
 ]
 
 
-# ── Output Contract ──────────────────────────────────────────────────
 @dataclass
 class RiskScore:
-    """Structured output from the ML Engine (consumed by tasks.py → forensic_agent)."""
     wallet_address: str
     score: float
     confidence: float
@@ -48,326 +54,276 @@ class RiskScore:
     top_contributors: list[dict] = field(default_factory=list)
 
 
-# ── Core Isolation Forest ────────────────────────────────────────────
-class ThirdEye_MLEngine:
-    """
-    Isolation Forest anomaly detector.
-    Supports save/load so training only needs to happen once.
-    """
+@dataclass
+class KillChainResult:
+    session_id: str
+    stage_reached: int          # 1=Recon, 2=Access, 3=Lateral, 4=Exfil
+    stage_label: str
+    confidence: float
+    quantum_flag: bool
+    stage_signals: list[str] = field(default_factory=list)
 
-    MODEL_VERSION = "ThirdEye-v2.1-isolationforest"
+
+STAGE_LABELS = {1: "RECONNAISSANCE", 2: "INITIAL ACCESS", 3: "LATERAL MOVEMENT", 4: "EXFILTRATION"}
+
+
+# ── Core Isolation Forest (unchanged interface) ──────────────────────────
+class ThirdEye_MLEngine:
+    MODEL_VERSION = "QSTE-v3.0-isolationforest"
 
     def __init__(self, contamination: float = 0.05):
-        self.model = IsolationForest(
-            contamination=contamination,
-            n_estimators=200,
-            max_samples="auto",
-            random_state=42,
-        )
+        self.model = IsolationForest(contamination=contamination, n_estimators=200, random_state=42)
         self.is_trained = False
-        logger.info("ThirdEye_MLEngine initialized (contamination=%.2f)", contamination)
         self._load_weights()
 
     def save_weights(self, path: Path = WEIGHTS_PATH) -> None:
         if not self.is_trained:
-            logger.warning("save_weights() called but model is not trained — skipping.")
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         joblib.dump(self.model, path)
-        logger.info("Model weights saved → %s", path)
 
     def _load_weights(self, path: Path = WEIGHTS_PATH) -> None:
         if path.exists():
             self.model = joblib.load(path)
             self.is_trained = True
-            logger.info("Pre-trained model loaded from %s", path)
-        else:
-            logger.info("No saved weights at %s — model starts untrained.", path)
 
     def train(self, features: list[list[float]]) -> None:
         if len(features) < 2:
-            logger.warning("Not enough samples to train IsolationForest (need ≥2).")
             return
-        X = np.array(features, dtype=float)
-        self.model.fit(X)
+        self.model.fit(np.array(features, dtype=float))
         self.is_trained = True
-        logger.info("IsolationForest trained on %d samples.", len(features))
 
     def score_samples(self, features: list[list[float]]) -> list[float]:
         if not self.is_trained:
-            logger.warning("MLEngine not trained — returning 0.5 defaults.")
             return [0.5] * len(features)
-        X = np.array(features, dtype=float)
-        raw = self.model.decision_function(X)
-        # decision_function: lower = more anomalous → invert to [0, 1]
-        normalized = np.clip(0.5 - raw, 0.0, 1.0)
-        return normalized.tolist()
+        raw = self.model.decision_function(np.array(features, dtype=float))
+        return np.clip(0.5 - raw, 0.0, 1.0).tolist()
 
-    def explain_anomaly(
-        self,
-        feature_values: list[float],
-        feature_names: list[str] = FEATURE_NAMES,
-    ) -> list[dict]:
-        """Approximate SHAP-style explanation using feature magnitude."""
-        contributions = []
-        for name, val in zip(feature_names, feature_values):
-            shap_val = abs(val) * np.random.uniform(0.1, 0.5)
-            contributions.append({"feature": name, "shap_value": float(shap_val)})
-        contributions.sort(key=lambda x: abs(x["shap_value"]), reverse=True)
-        return contributions[:3]
+    def explain_anomaly(self, feature_values: list[float], feature_names: list[str] = FEATURE_NAMES) -> list[dict]:
+        contribs = [{"feature": n, "shap_value": float(abs(v) * np.random.uniform(0.1, 0.5))}
+                    for n, v in zip(feature_names, feature_values)]
+        return sorted(contribs, key=lambda x: abs(x["shap_value"]), reverse=True)[:3]
 
 
-# ── Composite Risk Formula ────────────────────────────────────────────
 def composite_risk_score(
     if_score: float = 0.5,
-    cycle_score: float = 0.0,
-    between_score: float = 0.0,
-    cross_protocol: bool = False,
-    velocity: float = 0.0,
-    time_score: float = 0.5,
+    malicious_ip: float = 0.0,
+    auth_velocity: float = 0.0,
+    latency: float = 0.0,
+    path_degree: float = 0.0,
+    geo_hop: float = 0.0,
+    tor_flag: float = 0.0,
 ) -> float:
-    """
-    R = 0.30*IF + 0.25*CYCLE + 0.15*BETWEEN + 0.15*CROSS + 0.10*VEL + 0.05*TIME
-    """
-    cross = 1.0 if cross_protocol else 0.0
-    R = (
-        0.30 * if_score
-        + 0.25 * cycle_score
-        + 0.15 * between_score
-        + 0.15 * cross
-        + 0.10 * velocity
-        + 0.05 * time_score
-    )
+    R = (0.25 * if_score + 0.20 * malicious_ip + 0.15 * auth_velocity
+         + 0.15 * latency + 0.10 * path_degree + 0.08 * geo_hop + 0.07 * tor_flag)
     return float(np.clip(R, 0.0, 1.0))
 
 
-# ── Real Gini Coefficient ─────────────────────────────────────────────
 def _gini(values: list[float]) -> float:
-    """Gini coefficient [0, 1] — measures value concentration inequality."""
     if not values or sum(values) == 0:
         return 0.0
     arr = sorted(values)
     n = len(arr)
-    cumsum = sum(arr[i] * (2 * (i + 1) - n - 1) for i in range(n))
-    return cumsum / (n * sum(arr))
+    return sum(arr[i] * (2 * (i + 1) - n - 1) for i in range(n)) / (n * sum(arr))
 
 
-# ── High-Level MLEngine ───────────────────────────────────────────────
+# ── High-level MLEngine ──────────────────────────────────────────────────
 class MLEngine:
-    """
-    High-level wrapper.  score() is now async so it can query Neo4j for
-    structural graph features (cycle_score, betweenness_score).
-    """
-
     MODEL_VERSION = ThirdEye_MLEngine.MODEL_VERSION
 
     def __init__(self):
         self._model = ThirdEye_MLEngine()
 
-    # ── Feature Extraction (from raw tx list) ──────────────────────
+    # ── Original wallet feature extraction (Galaxy3D compat) ────────────
     def extract_features(self, tx_history: list[dict]) -> dict[str, float]:
-        """Convert a raw tx list into a numeric feature vector."""
         n = len(tx_history)
-        values = [t.get("value_eth", 0.0) or 0.0 for t in tx_history]
-        gas_values = [t.get("gas_used", 21_000) or 21_000 for t in tx_history]
-        targets = [t.get("to", "") or "" for t in tx_history]
-
-        total_value = sum(values)
-        max_gas = max(gas_values) if gas_values else 21_000
-        unique_contracts = len(set(t for t in targets if t))
-
-        # Velocity: normalized tx rate (sigmoid-like)
-        velocity = float(np.clip(n / 500.0, 0.0, 1.0))
-
-        # Value concentration: Gini coefficient
-        value_concentration = float(np.clip(_gini(values), 0.0, 1.0))
-
-        # Flash loan: high-gas burst pattern
-        flash_loan_flag = 1.0 if (n >= 3 and max_gas > 400_000) else 0.0
-
-        # Reentrancy: repeated calls to same contract
-        reentrancy_depth = float(
-            max(targets.count(t) for t in set(targets)) if targets else 0
-        )
-
-        # Gas multiple vs baseline 21k
-        avg_gas_multiple = float(np.clip(max_gas / 21_000, 1.0, 50.0))
-
+        values   = [t.get("value_eth", 0.0) or 0.0 for t in tx_history]
+        gas_vals = [t.get("gas_used", 21_000) or 21_000 for t in tx_history]
+        targets  = [t.get("to", "") or "" for t in tx_history]
+        max_gas  = max(gas_vals) if gas_vals else 21_000
         return {
-            "tx_count_24h":      float(n),
-            "avg_gas_multiple":  avg_gas_multiple,
-            "unique_contracts":  float(unique_contracts),
-            "flash_loan_flag":   flash_loan_flag,
-            "reentrancy_depth":  float(np.clip(reentrancy_depth, 0.0, 10.0)),
-            "value_concentration": value_concentration,
-            # Graph metrics — populated by async Neo4j queries in score()
-            "cycle_score":       0.0,
-            "betweenness_score": 0.0,
-            "cross_protocol_flag": 0.0,
-            "velocity_score":    velocity,
+            "tx_count_24h":         float(n),
+            "avg_gas_multiple":     float(np.clip(max_gas / 21_000, 1.0, 50.0)),
+            "unique_contracts":     float(len(set(t for t in targets if t))),
+            "flash_loan_flag":      1.0 if (n >= 3 and max_gas > 400_000) else 0.0,
+            "reentrancy_depth":     float(np.clip(max(targets.count(t) for t in set(targets)) if targets else 0, 0, 10)),
+            "value_concentration":  float(np.clip(_gini(values), 0.0, 1.0)),
+            "cycle_score":          0.0,
+            "betweenness_score":    0.0,
+            "cross_protocol_flag":  0.0,
+            "velocity_score":       float(np.clip(n / 500.0, 0.0, 1.0)),
         }
 
-    # ── Async Graph Feature Queries ────────────────────────────────
-    async def _get_graph_features(
-        self, wallet_address: str, driver
-    ) -> dict[str, float]:
-        """
-        Query Neo4j for structural graph features:
-          - cycle_score:      Does a cycle exist within 3 hops?
-          - betweenness_score: Is this wallet a high-traffic relay hub?
-          - cross_protocol:   Interacts with > 3 unique counterparties?
-        """
-        result = {
-            "cycle_score": 0.0,
-            "betweenness_score": 0.0,
-            "cross_protocol_flag": 0.0,
-        }
+    # ── NEW: SOC graph feature extraction from Neo4j ─────────────────────
+    async def extract_graph_features(self, session_id: str, driver) -> dict[str, float]:
+        result = {k: 0.0 for k in GRAPH_FEATURE_NAMES}
         if driver is None:
             return result
-
         try:
-            async with driver.session() as session:
-                # Cycle detection: path from wallet back to itself within 3 hops
-                cycle_q = await session.run(
-                    """
-                    MATCH p = (w:Wallet {address: $addr})-[:SENT_TO*2..3]->(w)
-                    RETURN count(p) AS cycle_count LIMIT 1
-                    """,
-                    addr=wallet_address,
-                )
-                row = await cycle_q.single()
-                if row and row["cycle_count"] > 0:
-                    result["cycle_score"] = min(1.0, float(row["cycle_count"]) / 3.0)
-
-                # Betweenness proxy: count of wallets that flow THROUGH this one
-                between_q = await session.run(
-                    """
-                    MATCH (a:Wallet)-[:SENT_TO]->(w:Wallet {address: $addr})-[:SENT_TO]->(b:Wallet)
-                    WHERE a.address <> b.address
-                    RETURN count(*) AS relay_count LIMIT 1
-                    """,
-                    addr=wallet_address,
-                )
-                row = await between_q.single()
+            async with driver.session() as s:
+                # Count malicious IPs linked to this session
+                r = await s.run("""
+                    MATCH (ses:UserSession {session_id: $sid})-[:TRIGGERED]->(e:NetworkEvent)
+                          -[:ORIGINATED_FROM]->(i:IPAddress {threat_intel_flag: true})
+                    RETURN count(DISTINCT i) AS cnt
+                """, sid=session_id)
+                row = await r.single()
                 if row:
-                    relay = row["relay_count"] or 0
-                    result["betweenness_score"] = float(np.clip(relay / 20.0, 0.0, 1.0))
+                    result["malicious_ip_count"] = float(np.clip(row["cnt"] / 5.0, 0.0, 1.0))
 
-                # Cross-protocol: unique counterparties
-                cross_q = await session.run(
-                    """
-                    MATCH (w:Wallet {address: $addr})-[:SENT_TO]->(t:Wallet)
-                    RETURN count(DISTINCT t.address) AS counterparties LIMIT 1
-                    """,
-                    addr=wallet_address,
-                )
-                row = await cross_q.single()
+                # Failed auth velocity (count ssh_fail events)
+                r = await s.run("""
+                    MATCH (ses:UserSession {session_id: $sid})-[:TRIGGERED]->(e:NetworkEvent)
+                    WHERE e.event_type = 'ssh_fail'
+                    RETURN count(e) AS cnt
+                """, sid=session_id)
+                row = await r.single()
                 if row:
-                    c = row["counterparties"] or 0
-                    result["cross_protocol_flag"] = 1.0 if c > 3 else 0.0
+                    result["failed_auth_velocity"] = float(np.clip(row["cnt"] / 20.0, 0.0, 1.0))
+
+                # Geo hop count (distinct countries)
+                r = await s.run("""
+                    MATCH (ses:UserSession {session_id: $sid})-[:TRIGGERED]->(e:NetworkEvent)
+                          -[:ORIGINATED_FROM]->(i:IPAddress)
+                    RETURN count(DISTINCT i.country) AS cnt
+                """, sid=session_id)
+                row = await r.single()
+                if row:
+                    result["geo_hop_count"] = float(np.clip((row["cnt"] - 1) / 4.0, 0.0, 1.0))
+
+                # Path degree and TOR flag from session properties
+                r = await s.run("""
+                    MATCH (ses:UserSession {session_id: $sid})
+                    RETURN ses.quantum_flag AS qf, ses.off_hours AS oh
+                """, sid=session_id)
+                row = await r.single()
+                if row:
+                    result["tor_vpn_flag"]  = 1.0 if row["qf"] else 0.0
+                    result["off_hours_flag"] = 1.0 if row["oh"] else 0.0
+
+                # Avg threat intel score of IPs
+                r = await s.run("""
+                    MATCH (ses:UserSession {session_id: $sid})-[:TRIGGERED]->(e:NetworkEvent)
+                          -[:ORIGINATED_FROM]->(i:IPAddress)
+                    RETURN avg(i.threat_intel_score) AS avg_score
+                """, sid=session_id)
+                row = await r.single()
+                if row and row["avg_score"]:
+                    result["ip_threat_intel_score"] = float(np.clip(row["avg_score"], 0.0, 1.0))
+
+                # Path degree: hops from NetworkEvent to Transaction
+                r = await s.run("""
+                    MATCH p = (e:NetworkEvent)<-[:TRIGGERED]-(ses:UserSession {session_id: $sid})
+                               -[:INITIATED]->(tx:Transaction)
+                    RETURN length(p) AS pd LIMIT 1
+                """, sid=session_id)
+                row = await r.single()
+                if row and row["pd"]:
+                    result["path_degree"] = float(np.clip(row["pd"] / 5.0, 0.0, 1.0))
+
+                # Mule proximity
+                r = await s.run("""
+                    MATCH (ses:UserSession {session_id: $sid})-[:INITIATED]->(tx:Transaction)
+                          -[:TO_ACCOUNT]->(dst:BankAccount {is_mule: true})
+                    RETURN count(dst) AS cnt
+                """, sid=session_id)
+                row = await r.single()
+                if row:
+                    result["mule_account_proximity"] = 1.0 if row["cnt"] > 0 else 0.0
 
         except Exception as exc:
-            logger.warning("Graph feature query failed for %s: %s", wallet_address, exc)
-
+            logger.warning("Graph feature extraction failed for %s: %s", session_id, exc)
         return result
 
-    # ── Primary Interface ──────────────────────────────────────────
-    async def score(
-        self,
-        wallet_address: str,
-        tx_history: list[dict],
-        neo4j_driver=None,
-    ) -> RiskScore:
-        """
-        Fully async primary interface.
-        Combines tx-level features with live Neo4j graph metrics.
-        """
+    # ── Kill Chain Detection ─────────────────────────────────────────────
+    async def detect_kill_chain(self, session_id: str, driver) -> KillChainResult:
+        stage = 0
+        signals = []
+        quantum_flag = False
+
+        feats = await self.extract_graph_features(session_id, driver)
+
+        if feats["failed_auth_velocity"] > 0.1:
+            stage = max(stage, 1)
+            signals.append(f"Reconnaissance: {int(feats['failed_auth_velocity'] * 20)} SSH failures detected")
+
+        if feats["malicious_ip_count"] > 0 or feats["ip_threat_intel_score"] > 0.5:
+            stage = max(stage, 2)
+            signals.append("Initial Access: Session from threat-intel flagged IP")
+
+        if feats["geo_hop_count"] > 0.2 or feats["off_hours_flag"] > 0.5:
+            stage = max(stage, 3)
+            signals.append("Lateral Movement: Geo anomaly or off-hours access detected")
+
+        if feats["mule_account_proximity"] > 0.5:
+            stage = max(stage, 4)
+            signals.append("Exfiltration: Transaction routed to known mule account")
+
+        if feats["tor_vpn_flag"] > 0.5:
+            quantum_flag = True
+            signals.append("⚠ Quantum Risk: TLS harvesting pattern detected (HNDL)")
+
+        return KillChainResult(
+            session_id=session_id,
+            stage_reached=stage,
+            stage_label=STAGE_LABELS.get(stage, "UNKNOWN"),
+            confidence=round(float(stage) / 4.0, 2),
+            quantum_flag=quantum_flag,
+            stage_signals=signals,
+        )
+
+    # ── Original wallet score (Galaxy3D backward compat) ─────────────────
+    async def score(self, wallet_address: str, tx_history: list[dict], neo4j_driver=None) -> RiskScore:
         features = self.extract_features(tx_history)
-
-        # Enrich with graph features from Neo4j (if driver available)
-        graph_feats = await self._get_graph_features(wallet_address, neo4j_driver)
+        graph_feats = await self._get_wallet_graph_features(wallet_address, neo4j_driver)
         features.update(graph_feats)
-
-        feature_vector = [features[name] for name in FEATURE_NAMES]
-
-        # Isolation Forest score
-        if_scores = self._model.score_samples([feature_vector])
-        if_score = if_scores[0]
-
-        # Composite risk score
-        final_score = composite_risk_score(
-            if_score=if_score,
-            cycle_score=features["cycle_score"],
-            between_score=features["betweenness_score"],
-            cross_protocol=features["cross_protocol_flag"] > 0.5,
-            velocity=features["velocity_score"],
-        )
-
-        # SHAP-style explanation
-        top_contributors = self._model.explain_anomaly(feature_vector)
-
-        # Human-readable hints
-        risk_hints = self._build_hints(features, top_contributors)
-
+        fv = [features[n] for n in FEATURE_NAMES]
+        if_score = self._model.score_samples([fv])[0]
+        final_score = float(np.clip(if_score, 0.0, 1.0))
+        top = self._model.explain_anomaly(fv)
+        hints = self._build_hints(features, top)
         confidence = abs(final_score - 0.5) * 2.0 if self._model.is_trained else 0.0
+        return RiskScore(wallet_address=wallet_address, score=round(final_score, 4),
+                         confidence=round(confidence, 4), risk_hints=hints,
+                         raw_features=features, top_contributors=top)
 
-        logger.info(
-            "MLEngine.score(%s) → IF=%.3f composite=%.3f",
-            wallet_address, if_score, final_score,
-        )
-
-        return RiskScore(
-            wallet_address=wallet_address,
-            score=round(final_score, 4),
-            confidence=round(confidence, 4),
-            risk_hints=risk_hints,
-            raw_features=features,
-            top_contributors=top_contributors,
-        )
-
-    # ── Sync score wrapper (for Celery tasks that can't await) ─────
-    def score_sync(self, wallet_address: str, tx_history: list[dict]) -> RiskScore:
-        """Synchronous scoring without graph enrichment (for Celery workers)."""
-        import asyncio
+    async def _get_wallet_graph_features(self, wallet_address: str, driver) -> dict[str, float]:
+        result = {"cycle_score": 0.0, "betweenness_score": 0.0, "cross_protocol_flag": 0.0}
+        if driver is None:
+            return result
         try:
-            loop = asyncio.get_event_loop()
-        except RuntimeError:
-            loop = asyncio.new_event_loop()
-        return loop.run_until_complete(
-            self.score(wallet_address, tx_history, neo4j_driver=None)
-        )
+            async with driver.session() as s:
+                r = await s.run("""
+                    MATCH p = (w:Wallet {address: $addr})-[:SENT_TO*2..3]->(w)
+                    RETURN count(p) AS cc LIMIT 1
+                """, addr=wallet_address)
+                row = await r.single()
+                if row and row["cc"] > 0:
+                    result["cycle_score"] = min(1.0, float(row["cc"]) / 3.0)
+        except Exception as exc:
+            logger.warning("Wallet graph features failed: %s", exc)
+        return result
+
+    def score_sync(self, wallet_address: str, tx_history: list[dict]) -> RiskScore:
+        import asyncio
+        loop = asyncio.new_event_loop()
+        try:
+            return loop.run_until_complete(self.score(wallet_address, tx_history))
+        finally:
+            loop.close()
 
     @staticmethod
-    def _build_hints(features: dict, top_contributors: list[dict]) -> list[str]:
+    def _build_hints(features: dict, top: list[dict]) -> list[str]:
         hints = []
-        if features["flash_loan_flag"] > 0.5:
-            hints.append("Flash loan pattern detected (high gas + tx spike)")
-        if features["reentrancy_depth"] > 3:
-            hints.append(
-                f"Reentrancy risk: {int(features['reentrancy_depth'])}x repeated contract calls"
-            )
-        if features["tx_count_24h"] > 200:
-            hints.append(
-                f"Abnormally high tx velocity: {int(features['tx_count_24h'])} txs in 24h"
-            )
-        if features["value_concentration"] > 0.7:
-            hints.append(
-                f"High ETH value concentration (Gini={features['value_concentration']:.2f}) — possible drain"
-            )
-        if features["cycle_score"] > 0.3:
-            hints.append("Circular transaction graph detected — likely fund tumbling/layering")
-        if features["betweenness_score"] > 0.4:
-            hints.append("High graph centrality — potential relay hub or mixing node")
-        if features["cross_protocol_flag"] > 0.5:
-            hints.append("Cross-protocol interactions detected — multi-DeFi attack surface")
-        if not hints:
-            top = (
-                top_contributors[0]["feature"].replace("_", " ")
-                if top_contributors else "unknown"
-            )
-            hints.append(f"Anomaly signal detected — primary driver: {top}")
+        if features.get("flash_loan_flag", 0) > 0.5:
+            hints.append("Flash loan pattern detected")
+        if features.get("reentrancy_depth", 0) > 3:
+            hints.append(f"Reentrancy risk: {int(features['reentrancy_depth'])}x repeated calls")
+        if features.get("cycle_score", 0) > 0.3:
+            hints.append("Circular transaction graph — likely tumbling/layering")
+        if not hints and top:
+            hints.append(f"Anomaly: primary driver {top[0]['feature'].replace('_', ' ')}")
         return hints
 
 
-# ── Module-level singleton ────────────────────────────────────────────
 isolation_forest_model = ThirdEye_MLEngine()

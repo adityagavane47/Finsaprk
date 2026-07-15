@@ -497,3 +497,234 @@ async def shield_blacklist(body: ShieldRequest):
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             content={"detail": str(exc)},
         )
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+#  QSTE — Banking SOC & Quantum Shield Endpoints
+# ═══════════════════════════════════════════════════════════════════════════
+
+@app.get("/api/graph/correlation", tags=["QSTE"])
+async def get_correlation_graph(limit: int = 100, request: Request = None):
+    """Return the correlated NetworkEvent → UserSession → Transaction graph."""
+    driver = request.app.state.neo4j
+    async with driver.session() as s:
+        nodes_r = await s.run("""
+            MATCH (ses:UserSession)
+            WITH ses ORDER BY ses.risk_score DESC LIMIT $limit
+            OPTIONAL MATCH (ses)-[:TRIGGERED]->(e:NetworkEvent)-[:ORIGINATED_FROM]->(ip:IPAddress)
+            OPTIONAL MATCH (a:BankAccount)-[:OWNS]->(ses)
+            OPTIONAL MATCH (ses)-[:INITIATED]->(tx:Transaction)
+            RETURN ses, e, ip, a, tx
+        """, limit=limit)
+        rows = await nodes_r.data()
+
+    nodes, links, seen = [], [], set()
+
+    def add_node(nid, ntype, label, risk, extra=None):
+        if nid and nid not in seen:
+            seen.add(nid)
+            nodes.append({"id": nid, "type": ntype, "label": label,
+                          "riskScore": risk, **(extra or {})})
+
+    for row in rows:
+        ses = row.get("ses") or {}
+        e   = row.get("e")  or {}
+        ip  = row.get("ip") or {}
+        a   = row.get("a")  or {}
+        tx  = row.get("tx") or {}
+
+        sid = ses.get("session_id")
+        if not sid:
+            continue
+
+        add_node(sid, "session", sid[:12], ses.get("risk_score", 0),
+                 {"killChainStage": ses.get("kill_chain_stage", 0),
+                  "quantumFlag": ses.get("quantum_flag", False),
+                  "attackType": ses.get("attack_type", "unknown")})
+
+        eid = e.get("event_id")
+        if eid:
+            add_node(eid, "network_event", e.get("event_type", "event"),
+                     0.6 if e.get("severity") == "CRITICAL" else 0.3,
+                     {"severity": e.get("severity"), "sourceIp": e.get("source_ip")})
+            links.append({"source": sid, "target": eid, "type": "TRIGGERED"})
+
+        pip = ip.get("ip")
+        if pip:
+            add_node(pip, "ip", pip, float(ip.get("threat_intel_score", 0)),
+                     {"isTor": ip.get("is_tor", False), "country": ip.get("country")})
+            if eid:
+                links.append({"source": eid, "target": pip, "type": "ORIGINATED_FROM"})
+
+        acc = a.get("account_id")
+        if acc:
+            add_node(acc, "account", acc, 0.2,
+                     {"accountType": a.get("account_type"), "isMule": a.get("is_mule", False)})
+            links.append({"source": acc, "target": sid, "type": "OWNS"})
+
+        txid = tx.get("tx_id")
+        if txid:
+            add_node(txid, "transaction", f"₹{tx.get('amount', 0):,.0f}",
+                     float(tx.get("risk_score", 0)),
+                     {"amount": tx.get("amount"), "channel": tx.get("channel")})
+            links.append({"source": sid, "target": txid, "type": "INITIATED"})
+
+    return {"nodes": nodes, "links": links}
+
+
+@app.get("/api/telemetry/live-feed", tags=["QSTE"])
+async def live_feed(request: Request = None):
+    """SSE stream — emits the 20 most recent NetworkEvents every 5 seconds."""
+    from sse_starlette.sse import EventSourceResponse
+    import asyncio, json as _json
+
+    async def generator():
+        driver = request.app.state.neo4j
+        while True:
+            try:
+                async with driver.session() as s:
+                    r = await s.run("""
+                        MATCH (e:NetworkEvent)-[:ORIGINATED_FROM]->(i:IPAddress)
+                        RETURN e.event_id AS id, e.event_type AS type,
+                               e.severity AS severity, e.timestamp AS ts,
+                               e.source_ip AS ip, e.session_id AS session_id,
+                               i.country AS country, i.threat_intel_flag AS flagged
+                        ORDER BY e.timestamp DESC LIMIT 20
+                    """)
+                    events = await r.data()
+                yield {"data": _json.dumps(events)}
+            except Exception:
+                yield {"data": "[]"}
+            await asyncio.sleep(5)
+
+    return EventSourceResponse(generator())
+
+
+@app.get("/api/forensic/session/{session_id}", tags=["QSTE"])
+async def get_session_forensic(session_id: str, request: Request = None):
+    """Run forensic analysis on a specific UserSession node."""
+    from core.ml_engine import MLEngine, composite_risk_score
+    from core.psi_engine import match_network_session
+    from agent.forensic_agent import ForensicAgent
+    from database import run_query
+
+    driver = request.app.state.neo4j
+    ml     = MLEngine()
+    agent  = ForensicAgent()
+
+    graph_feats = await ml.extract_graph_features(session_id, driver)
+    kill_chain  = await ml.detect_kill_chain(session_id, driver)
+    sig_matches = match_network_session(session_id, graph_feats, kill_chain.stage_reached)
+
+    risk_score = composite_risk_score(
+        malicious_ip=graph_feats.get("malicious_ip_count", 0),
+        auth_velocity=graph_feats.get("failed_auth_velocity", 0),
+        latency=graph_feats.get("session_to_tx_latency", 0),
+        path_degree=graph_feats.get("path_degree", 0),
+        geo_hop=graph_feats.get("geo_hop_count", 0),
+        tor_flag=graph_feats.get("tor_vpn_flag", 0),
+    )
+
+    rows = await run_query(
+        "MATCH (a:BankAccount)-[:OWNS]->(s:UserSession {session_id: $sid}) "
+        "RETURN a.account_id AS acc, a.account_type AS atype, a.kyc_tier AS tier LIMIT 1",
+        {"sid": session_id},
+    )
+    acc_row = rows[0] if rows else {}
+    account_id = acc_row.get("acc", "UNKNOWN")
+
+    report = await agent.analyze_session(
+        session_id=session_id, account_id=account_id,
+        risk_score=risk_score, kill_chain_stage=kill_chain.stage_reached,
+        risk_hints=kill_chain.stage_signals, signature_matches=sig_matches,
+        quantum_flag=kill_chain.quantum_flag,
+        account_type=acc_row.get("atype", "savings"),
+        kyc_tier=int(acc_row.get("tier") or 2),
+    )
+    return {**report.to_dict(), "graph_features": graph_feats, "kill_chain": kill_chain.__dict__}
+
+
+class ZKProofRequest(BaseModel):
+    session_id: str
+    risk_score: float
+    malicious_ips: float = 0.0
+    auth_failures: float = 0.0
+    geo_hops: float = 0.0
+    quantum_flag: bool = False
+    threshold: float = 0.65
+
+
+@app.post("/api/zk/generate-proof", tags=["QSTE"])
+async def generate_zk_proof(body: ZKProofRequest):
+    """Generate a Groth16 ZK proof for a session's risk signals."""
+    from agent.zk_service import zk_service
+    zk_input = zk_service.build_input(
+        risk_score=body.risk_score,
+        malicious_ips=body.malicious_ips,
+        auth_failures=body.auth_failures,
+        geo_hops=body.geo_hops,
+        quantum_flag=body.quantum_flag,
+        threshold=body.threshold,
+    )
+    result = zk_service.generate_proof(zk_input)
+    return {"session_id": body.session_id, "input": zk_input, **result}
+
+
+@app.post("/api/simulate-hndl-attack", tags=["QSTE"])
+async def simulate_hndl(request: Request = None):
+    """Simulate a Harvest-Now-Decrypt-Later attack chain for demo."""
+    import secrets, random as _random
+    from agent.zk_service import zk_service
+
+    sid = f"SES-HNDL-DEMO-{secrets.token_hex(4).upper()}"
+    acc = "ACC-1005"
+    driver = request.app.state.neo4j
+
+    async with driver.session() as s:
+        # Inject TLS scan events
+        for i in range(4):
+            await s.run("""
+                MERGE (e:NetworkEvent {event_id: $eid})
+                SET e.event_type='tls_scan', e.severity='HIGH',
+                    e.timestamp=datetime(), e.source_ip='185.220.101.47',
+                    e.session_id=$sid, e.seeded=true
+                WITH e MATCH (i:IPAddress {ip:'185.220.101.47'}) MERGE (e)-[:ORIGINATED_FROM]->(i)
+            """, eid=f"{sid}-EVT-{i}", sid=sid)
+
+        await s.run("""
+            MERGE (ses:UserSession {session_id: $sid})
+            SET ses.account_id=$acc, ses.source_ip='185.220.101.47',
+                ses.risk_score=0.93, ses.kill_chain_stage=4,
+                ses.attack_type='hndl', ses.quantum_flag=true,
+                ses.timestamp=datetime(), ses.seeded=true
+            WITH ses MATCH (a:BankAccount {account_id:$acc}) MERGE (a)-[:OWNS]->(ses)
+            WITH ses MATCH (e:NetworkEvent {session_id:$sid}) MERGE (ses)-[:TRIGGERED]->(e)
+        """, sid=sid, acc=acc)
+
+        tx_id = f"TX-HNDL-DEMO-{secrets.token_hex(4)}"
+        await s.run("""
+            MERGE (tx:Transaction {tx_id:$txid})
+            SET tx.amount=2500000, tx.currency='INR', tx.channel='swift',
+                tx.timestamp=datetime(), tx.risk_score=0.95,
+                tx.session_id=$sid, tx.seeded=true
+            WITH tx MATCH (ses:UserSession {session_id:$sid}) MERGE (ses)-[:INITIATED]->(tx)
+            WITH tx MATCH (src:BankAccount {account_id:$src}) MATCH (dst:BankAccount {account_id:$dst})
+            MERGE (tx)-[:FROM_ACCOUNT]->(src) MERGE (tx)-[:TO_ACCOUNT]->(dst)
+        """, txid=tx_id, sid=sid, src=acc, dst="ACC-1017")
+
+    # Generate ZK proof
+    zk_input = zk_service.build_input(
+        risk_score=0.93, malicious_ips=0.9, auth_failures=0.0,
+        geo_hops=0.0, quantum_flag=True, threshold=0.65,
+    )
+    proof = zk_service.generate_proof(zk_input)
+
+    return {
+        "session_id": sid,
+        "attack_type": "harvest_now_decrypt_later",
+        "risk_score": 0.93,
+        "quantum_flag": True,
+        "zk_proof": proof,
+        "message": "HNDL attack chain injected. ZK proof generated. Submit on-chain to flag session.",
+    }
+

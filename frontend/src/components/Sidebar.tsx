@@ -4,13 +4,12 @@
  */
 
 import React, { useCallback, useState } from "react";
-import {
-  motion,
-  AnimatePresence,
-} from "framer-motion";
+import { motion, AnimatePresence } from "framer-motion";
 import type { Variants } from "framer-motion";
 import type { GalaxyNode } from "./Galaxy3D";
 import ThreatActivityGraph from "./ThreatActivityGraph";
+import KillChainBar from "./KillChainBar";
+import ZKShieldPanel from "./ZKShieldPanel";
 
 const API_BASE = "";
 
@@ -26,10 +25,14 @@ export interface ForensicReport {
 }
 
 interface SidebarProps {
-  selectedNode: GalaxyNode | null;
+  node?: GalaxyNode | null;
+  selectedNode?: GalaxyNode | null;
   onClose: () => void;
   isExploitDetected?: boolean;
   reportData?: ForensicReport | null;
+  sessionReport?: any | null;
+  sessionLoading?: boolean;
+  selectedSessionId?: string;
 }
 
 // ── Color helpers ───────────────────────────────────────────────
@@ -39,6 +42,14 @@ const RISK_COLORS: Record<string, string> = {
   MEDIUM:   "#FFD700",
   LOW:      "#4ADE80",
 };
+
+const SEV_STYLE_MINI: Record<string, string> = {
+  CRITICAL: "text-red-400 border-red-500/40",
+  HIGH:     "text-orange-400 border-orange-500/40",
+  MEDIUM:   "text-amber-400 border-amber-500/40",
+  LOW:      "text-slate-400 border-slate-600",
+};
+
 
 function scoreToColor(score: number): string {
   if (score > 0.85) return "#FF3B3B";
@@ -168,17 +179,149 @@ function LiveDot({ color }: { color: string }) {
 
 // ── Main Component ─────────────────────────────────────────────
 export default function Sidebar({
-  selectedNode,
+  node,
+  selectedNode: _selectedNode,
   onClose,
   isExploitDetected = false,
   reportData,
+  sessionReport,
+  sessionLoading,
+  selectedSessionId,
 }: SidebarProps) {
+  // Support both `node` and `selectedNode` prop names for backward compat
+  const selectedNode = node ?? _selectedNode ?? null;
   const [report, setReport] = useState<ForensicReport | null>(reportData ?? null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [txStatus, setTxStatus] = useState<"idle" | "pending" | "success" | "error">("idle");
   const [txHash, setTxHash] = useState<string | null>(null);
   const [expandedGraph, setExpandedGraph] = useState(false);
+
+  // ── Session (SOC) panel — shown when a correlation session is selected ─
+  if (selectedSessionId && (sessionReport || sessionLoading)) {
+    const sr = sessionReport;
+    return (
+      <motion.div
+        className="w-80 flex-shrink-0 h-full flex flex-col bg-gray-950 border-l border-slate-800 overflow-y-auto"
+        initial={{ x: "100%", opacity: 0 }}
+        animate={{ x: 0, opacity: 1 }}
+        exit={{ x: "100%", opacity: 0 }}
+        transition={{ type: "spring", stiffness: 320, damping: 30 }}
+      >
+        {/* Header */}
+        <div className="flex items-center gap-2 px-4 py-3 border-b border-slate-800">
+          <span className="font-mono text-xs font-bold text-amber-400 tracking-widest flex-1">SOC SESSION REPORT</span>
+          <button onClick={onClose} className="text-slate-500 hover:text-slate-300 font-mono text-sm">✕</button>
+        </div>
+
+        {sessionLoading ? (
+          <div className="flex-1 flex items-center justify-center">
+            <span className="font-mono text-xs text-cyan-400 animate-pulse">ANALYZING SESSION…</span>
+          </div>
+        ) : sr ? (
+          <div className="flex-1 p-3 space-y-3">
+            {/* Session ID */}
+            <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
+              <div className="font-mono text-[9px] text-slate-500 mb-1">SESSION ID</div>
+              <div className="font-mono text-xs text-amber-400 truncate">{sr.session_id}</div>
+              {sr.account_id && <div className="font-mono text-[10px] text-slate-400 mt-1">Account: {sr.account_id}</div>}
+            </div>
+
+            {/* Risk + Level */}
+            <div className="grid grid-cols-2 gap-2">
+              <div className="bg-slate-900 border border-slate-800 rounded-lg p-2 text-center">
+                <div className="font-mono text-[9px] text-slate-500">RISK SCORE</div>
+                <div className="font-mono text-lg font-bold" style={{ color: scoreToColor(sr.risk_score) }}>
+                  {(sr.risk_score * 100).toFixed(0)}%
+                </div>
+              </div>
+              <div className="bg-slate-900 border border-slate-800 rounded-lg p-2 text-center">
+                <div className="font-mono text-[9px] text-slate-500">LEVEL</div>
+                <div className="font-mono text-sm font-bold" style={{ color: RISK_COLORS[sr.risk_level] || "#fff" }}>
+                  {sr.risk_level}
+                </div>
+              </div>
+            </div>
+
+            {/* Kill chain */}
+            <KillChainBar stage={sr.kill_chain_stage || 0} />
+
+            {/* Quantum risk */}
+            {sr.quantum_risk_flag && (
+              <div className="flex items-center gap-2 bg-purple-500/10 border border-purple-500/30 rounded-lg px-3 py-2">
+                <span className="text-purple-400">⚠</span>
+                <span className="font-mono text-xs text-purple-300 font-bold">HNDL QUANTUM RISK</span>
+              </div>
+            )}
+
+            {/* Executive summary */}
+            {sr.executive_summary && (
+              <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
+                <div className="font-mono text-[9px] text-slate-500 mb-1">EXECUTIVE SUMMARY</div>
+                <p className="font-mono text-xs text-slate-300 leading-relaxed">{sr.executive_summary}</p>
+              </div>
+            )}
+
+            {/* Threat narrative */}
+            {sr.threat_narrative && (
+              <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
+                <div className="font-mono text-[9px] text-slate-500 mb-1">THREAT NARRATIVE</div>
+                <p className="font-mono text-xs text-slate-400 leading-relaxed">{sr.threat_narrative}</p>
+              </div>
+            )}
+
+            {/* Attack timeline */}
+            {sr.attack_timeline?.length > 0 && (
+              <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
+                <div className="font-mono text-[9px] text-slate-500 mb-2">ATTACK TIMELINE</div>
+                <div className="space-y-1.5">
+                  {sr.attack_timeline.slice(0, 5).map((ev: any, i: number) => (
+                    <div key={i} className="flex gap-2 items-start">
+                      <span className="font-mono text-[9px] text-slate-600 w-12 flex-shrink-0">{ev.timestamp || `T+${i}`}</span>
+                      <span className="font-mono text-[10px] text-slate-300 flex-1">{ev.event}</span>
+                      <span className={`font-mono text-[8px] border px-1 rounded flex-shrink-0 ${SEV_STYLE_MINI[ev.severity] || "text-slate-500 border-slate-700"}`}>
+                        {ev.severity}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Recommended actions */}
+            {sr.recommended_actions?.length > 0 && (
+              <div className="bg-slate-900 border border-slate-800 rounded-lg p-3">
+                <div className="font-mono text-[9px] text-slate-500 mb-2">ACTIONS</div>
+                <ul className="space-y-1">
+                  {sr.recommended_actions.map((a: string, i: number) => (
+                    <li key={i} className="flex gap-2 items-start font-mono text-xs text-slate-300">
+                      <span className="text-cyan-400 flex-shrink-0">{i + 1}.</span>
+                      {a}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* ZK Shield Panel */}
+            <ZKShieldPanel
+              sessionId={sr.session_id}
+              riskScore={sr.risk_score}
+              quantumFlag={sr.quantum_risk_flag}
+              maliciousIps={sr.graph_features?.malicious_ip_count ?? 0}
+              authFailures={sr.graph_features?.failed_auth_velocity ?? 0}
+              geoHops={sr.graph_features?.geo_hop_count ?? 0}
+            />
+          </div>
+        ) : (
+          <div className="flex-1 flex items-center justify-center">
+            <span className="font-mono text-xs text-slate-600">No report available</span>
+          </div>
+        )}
+      </motion.div>
+    );
+  }
+
 
   const fetchReport = useCallback(async () => {
     if (!selectedNode) return;

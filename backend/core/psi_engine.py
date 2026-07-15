@@ -11,19 +11,26 @@ import logging
 from dataclasses import dataclass, field
 from enum import Enum
 
-logger = logging.getLogger("Third Eye.psi_engine")
+logger = logging.getLogger("qste.psi_engine")
 
 
 # ── Exploit Categories ─────────────────────────────────────────────
 class ExploitCategory(str, Enum):
-    REENTRANCY          = "reentrancy"
-    FLASH_LOAN          = "flash_loan"
-    PRICE_MANIPULATION  = "price_manipulation"
-    SANDWICH_ATTACK     = "sandwich_attack"
-    GOVERNANCE_ATTACK   = "governance_attack"
-    BRIDGE_EXPLOIT      = "bridge_exploit"
-    PSI_ADDRESS_HIT     = "psi_address_hit"
-    UNKNOWN             = "unknown"
+    # DeFi (original)
+    REENTRANCY              = "reentrancy"
+    FLASH_LOAN              = "flash_loan"
+    PRICE_MANIPULATION      = "price_manipulation"
+    SANDWICH_ATTACK         = "sandwich_attack"
+    GOVERNANCE_ATTACK       = "governance_attack"
+    BRIDGE_EXPLOIT          = "bridge_exploit"
+    PSI_ADDRESS_HIT         = "psi_address_hit"
+    # Banking (new)
+    CREDENTIAL_STUFFING     = "credential_stuffing"
+    ACCOUNT_TAKEOVER        = "account_takeover"
+    HARVEST_NOW_DECRYPT_LATER = "harvest_now_decrypt_later"
+    MULE_TRANSFER           = "mule_transfer"
+    GEO_ANOMALY_LOGIN       = "geo_anomaly_login"
+    UNKNOWN                 = "unknown"
 
 
 @dataclass
@@ -301,5 +308,82 @@ class PSIEngine:
         return next((s for s in self.signatures if s["id"] == sig_id), None)
 
 
+
+# ── Banking Signature Database (appended) ─────────────────────────────
+BANKING_SIGNATURES: list[dict] = [
+    {
+        "id": "PSI-101",
+        "name": "Credential Stuffing",
+        "category": ExploitCategory.CREDENTIAL_STUFFING,
+        "description": ">8 SSH failures from same IP subnet followed by successful session and immediate transfer",
+        "min_failed_auth": 8,
+    },
+    {
+        "id": "PSI-102",
+        "name": "Account Takeover",
+        "category": ExploitCategory.ACCOUNT_TAKEOVER,
+        "description": "Foreign IP login with geo anomaly followed by high-value outbound transfer",
+        "requires_geo_anomaly": True,
+    },
+    {
+        "id": "PSI-103",
+        "name": "Harvest-Now-Decrypt-Later",
+        "category": ExploitCategory.HARVEST_NOW_DECRYPT_LATER,
+        "description": "TLS endpoint scanning followed by long dormancy then sudden high-value transfer",
+        "requires_tls_scan": True,
+    },
+    {
+        "id": "PSI-104",
+        "name": "Mule Transfer Chain",
+        "category": ExploitCategory.MULE_TRANSFER,
+        "description": "Transaction destination is a known mule account with multiple inbound sources",
+        "requires_mule_dest": True,
+    },
+]
+
+
+def match_network_session(
+    session_id: str,
+    graph_features: dict[str, float],
+    kill_chain_stage: int = 0,
+) -> list[dict]:
+    """
+    Match a banking session against PSI-101..104 signatures.
+    Returns a list of match dicts (id, name, description, confidence).
+    """
+    matches = []
+
+    if graph_features.get("failed_auth_velocity", 0) > 0.3:
+        matches.append({
+            "id": "PSI-101", "name": "Credential Stuffing",
+            "description": BANKING_SIGNATURES[0]["description"],
+            "confidence": min(1.0, graph_features["failed_auth_velocity"] * 1.5),
+        })
+
+    if graph_features.get("geo_hop_count", 0) > 0.3 and graph_features.get("malicious_ip_count", 0) > 0:
+        matches.append({
+            "id": "PSI-102", "name": "Account Takeover",
+            "description": BANKING_SIGNATURES[1]["description"],
+            "confidence": min(1.0, (graph_features["geo_hop_count"] + graph_features["malicious_ip_count"]) / 2),
+        })
+
+    if graph_features.get("tor_vpn_flag", 0) > 0.5:
+        matches.append({
+            "id": "PSI-103", "name": "Harvest-Now-Decrypt-Later",
+            "description": BANKING_SIGNATURES[2]["description"],
+            "confidence": 0.91,
+        })
+
+    if graph_features.get("mule_account_proximity", 0) > 0.5:
+        matches.append({
+            "id": "PSI-104", "name": "Mule Transfer Chain",
+            "description": BANKING_SIGNATURES[3]["description"],
+            "confidence": 0.88,
+        })
+
+    return sorted(matches, key=lambda m: m["confidence"], reverse=True)
+
+
 # ── Module-level singleton ────────────────────────────────────────
 psi_service = ThirdEyePSI()
+

@@ -261,7 +261,133 @@ def shield_wallet(wallet_address: str):
     TODO (Member 2): Implement contract call via ethers.js / web3.py
     """
     logger.info("shield_wallet task triggered for %s", wallet_address)
-    # TODO (Member 2): Use ethers/web3.py to call Guardian contract
     from core.audit import audit_logger
     audit_logger.log_shield(wallet_address, tx_hash="0x_pending", triggered_by="celery")
     return {"wallet": wallet_address, "status": "shield_queued"}
+
+
+# ── Task: Analyze Banking Session ────────────────────────────────────────
+@celery_app.task(
+    bind=True, name="tasks.analyze_session",
+    max_retries=3, default_retry_delay=15, soft_time_limit=90, time_limit=120,
+)
+def analyze_session(self, session_id: str):
+    """
+    Full SOC pipeline for a banking session node:
+      1. Extract graph-topology features from Neo4j
+      2. Detect kill-chain stage
+      3. Run PSI signature matching
+      4. Call ForensicAgent.analyze_session() if risk >= threshold
+      5. Persist result back to Neo4j session node
+      6. Publish to Redis for SSE streaming
+    """
+    logger.info("analyze_session started: %s", session_id)
+    try:
+        from core.ml_engine import MLEngine
+        from core.psi_engine import match_network_session
+        from agent.forensic_agent import ForensicAgent
+        from database import get_driver, run_query
+
+        ml    = MLEngine()
+        agent = ForensicAgent()
+
+        # Need a live driver — create one inline for the Celery worker context
+        driver = get_driver()
+
+        graph_feats   = run_async(ml.extract_graph_features(session_id, driver))
+        kill_chain    = run_async(ml.detect_kill_chain(session_id, driver))
+        sig_matches   = match_network_session(session_id, graph_feats, kill_chain.stage_reached)
+
+        # Composite risk from graph features
+        from core.ml_engine import composite_risk_score
+        risk_score = composite_risk_score(
+            malicious_ip=graph_feats.get("malicious_ip_count", 0),
+            auth_velocity=graph_feats.get("failed_auth_velocity", 0),
+            latency=graph_feats.get("session_to_tx_latency", 0),
+            path_degree=graph_feats.get("path_degree", 0),
+            geo_hop=graph_feats.get("geo_hop_count", 0),
+            tor_flag=graph_feats.get("tor_vpn_flag", 0),
+        )
+
+        result = {
+            "session_id": session_id,
+            "risk_score": round(risk_score, 4),
+            "kill_chain_stage": kill_chain.stage_reached,
+            "stage_label": kill_chain.stage_label,
+            "quantum_flag": kill_chain.quantum_flag,
+            "stage_signals": kill_chain.stage_signals,
+            "signature_matches": sig_matches,
+            "forensic_report": None,
+        }
+
+        # Forensic report if above threshold
+        if risk_score >= RISK_THRESHOLD_FORENSIC:
+            # Fetch account info from Neo4j
+            rows = run_async(run_query(
+                "MATCH (a:BankAccount)-[:OWNS]->(s:UserSession {session_id: $sid}) "
+                "RETURN a.account_id AS acc, a.account_type AS atype, a.kyc_tier AS tier LIMIT 1",
+                {"sid": session_id},
+            ))
+            acc_row    = rows[0] if rows else {}
+            account_id = acc_row.get("acc", "UNKNOWN")
+
+            report = run_async(agent.analyze_session(
+                session_id=session_id,
+                account_id=account_id,
+                risk_score=risk_score,
+                kill_chain_stage=kill_chain.stage_reached,
+                risk_hints=kill_chain.stage_signals,
+                signature_matches=sig_matches,
+                quantum_flag=kill_chain.quantum_flag,
+                account_type=acc_row.get("atype", "savings"),
+                kyc_tier=int(acc_row.get("tier") or 2),
+            ))
+            result["forensic_report"] = report.to_dict()
+
+        # Persist risk score back to session node
+        run_async(run_query(
+            "MATCH (s:UserSession {session_id: $sid}) "
+            "SET s.risk_score = $rs, s.kill_chain_stage = $kc, s.quantum_flag = $qf",
+            {"sid": session_id, "rs": risk_score,
+             "kc": kill_chain.stage_reached, "qf": kill_chain.quantum_flag},
+        ))
+
+        # Publish to Redis for SSE
+        try:
+            import redis, json as _json, os
+            r = redis.from_url(os.getenv("CELERY_BROKER_URL", "redis://localhost:6379/0"))
+            r.publish("forensic:alerts", _json.dumps(result))
+        except Exception:
+            pass  # Non-critical
+
+        logger.info("analyze_session done: %s → %.3f stage=%d", session_id, risk_score, kill_chain.stage_reached)
+        return result
+
+    except Exception as exc:
+        logger.error("analyze_session failed %s: %s", session_id, exc, exc_info=True)
+        raise self.retry(exc=exc)
+
+
+# ── Task: Sweep all banking sessions ────────────────────────────────────
+@celery_app.task(name="tasks.sweep_banking_sessions")
+def sweep_banking_sessions():
+    """Enqueue analyze_session for all unanalyzed/stale UserSession nodes."""
+    from database import run_query
+    rows = run_async(run_query(
+        "MATCH (s:UserSession) "
+        "WHERE s.risk_score IS NULL OR s.last_analyzed < datetime() - duration('PT5M') "
+        "WITH s LIMIT 200 SET s.last_analyzed = datetime() RETURN s.session_id AS sid"
+    ))
+    for row in rows:
+        if row.get("sid"):
+            analyze_session.delay(row["sid"])
+    logger.info("sweep_banking_sessions: queued %d sessions", len(rows))
+    return {"queued": len(rows)}
+
+
+# Update beat schedule
+celery_app.conf.beat_schedule["sweep-banking-sessions-every-60s"] = {
+    "task": "tasks.sweep_banking_sessions",
+    "schedule": 60.0,
+}
+
