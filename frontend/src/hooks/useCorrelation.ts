@@ -3,7 +3,13 @@
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { CorrelationNode, CorrelationLink } from "../components/CorrelationGraph";
+import type { CorrelationNode } from "../components/CorrelationGraph";
+
+interface CorrelationLink {
+  source: string;
+  target: string;
+  type: string;
+}
 
 interface UseCorrelationReturn {
   nodes: CorrelationNode[];
@@ -11,12 +17,7 @@ interface UseCorrelationReturn {
   loading: boolean;
   error: string | null;
   refresh: () => Promise<void>;
-  /** Stats derived from graph */
-  stats: {
-    criticalCount: number;
-    quantumFlagCount: number;
-    exfilCount: number;
-  };
+  stats: { criticalCount: number; hndlCount: number; exfilCount: number };
 }
 
 export function useCorrelation(enabled = true, intervalMs = 30_000): UseCorrelationReturn {
@@ -49,9 +50,9 @@ export function useCorrelation(enabled = true, intervalMs = 30_000): UseCorrelat
   }, [enabled, refresh, intervalMs]);
 
   const stats = {
-    criticalCount:    nodes.filter(n => n.riskScore >= 0.85).length,
-    quantumFlagCount: nodes.filter(n => n.quantumFlag).length,
-    exfilCount:       nodes.filter(n => n.killChainStage === 4).length,
+    criticalCount: nodes.filter(n => n.riskScore >= 0.85).length,
+    hndlCount:     nodes.filter(n => n.hndlFlag).length,
+    exfilCount:    nodes.filter(n => n.killChainStage === 4).length,
   };
 
   return { nodes, links, loading, error, refresh, stats };

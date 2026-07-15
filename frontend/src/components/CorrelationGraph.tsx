@@ -1,134 +1,177 @@
 /**
- * CorrelationGraph.tsx — SOC Network-to-Financial Correlated Threat Graph
- * Uses react-force-graph-3d (already in package.json) in 2D mode.
+ * CorrelationGraph.tsx — QSTE v2 SOC-Financial 3D Force Graph
+ * Node types: session | network_event | ip | account | transaction | cipher_probe
  */
 
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import ForceGraph3D from "react-force-graph-3d";
+import * as THREE from "three";
 
 export interface CorrelationNode {
   id: string;
-  type: "session" | "network_event" | "ip" | "account" | "transaction";
+  type: "session" | "network_event" | "ip" | "account" | "transaction" | "cipher_probe";
   label: string;
   riskScore: number;
   killChainStage?: number;
-  quantumFlag?: boolean;
+  hndlFlag?: boolean;
   attackType?: string;
-  severity?: string;
-  sourceIp?: string;
-  isTor?: boolean;
-  country?: string;
-  accountType?: string;
+  encSuite?: string;
   isMule?: boolean;
-  amount?: number;
-  channel?: string;
+  threatFlag?: boolean;
+  isKnownApt?: boolean;
+  flagged?: boolean;
+  cipherTargeted?: string;
+  x?: number; y?: number; z?: number;
+  __threeObj?: THREE.Object3D;
 }
 
-export interface CorrelationLink {
+interface CorrelationLink {
   source: string;
   target: string;
   type: string;
 }
 
 interface Props {
-  nodes: CorrelationNode[];
-  links: CorrelationLink[];
   onSessionSelect?: (node: CorrelationNode) => void;
+  selectedSessionId?: string;
+  onRegisterRefresh?: (fn: () => void) => void;
 }
 
 const NODE_COLORS: Record<string, string> = {
-  session:       "#f59e0b",
-  network_event: "#ef4444",
-  ip:            "#f97316",
-  account:       "#06b6d4",
-  transaction:   "#22c55e",
+  session:       "#00d4ff",
+  network_event: "#ff8c00",
+  ip:            "#ff3b3b",
+  account:       "#4ade80",
+  transaction:   "#ffd700",
+  cipher_probe:  "#a855f7",
 };
 
-const LINK_COLORS: Record<string, string> = {
-  TRIGGERED:       "#ef444488",
-  ORIGINATED_FROM: "#f9731688",
-  OWNS:            "#06b6d488",
-  INITIATED:       "#22c55e88",
-};
+function nodeColor(n: CorrelationNode): string {
+  if (n.type === "session" && n.hndlFlag) return "#f97316";   // HNDL = amber
+  if (n.type === "ip"      && n.isKnownApt) return "#dc2626";
+  if (n.type === "account" && n.isMule)     return "#f43f5e";
+  return NODE_COLORS[n.type] ?? "#64748b";
+}
 
-export default function CorrelationGraph({ nodes, links, onSessionSelect }: Props) {
+function nodeSize(n: CorrelationNode): number {
+  if (n.type === "session")   return 4 + (n.riskScore ?? 0) * 6;
+  if (n.type === "ip")        return 3 + (n.riskScore ?? 0) * 4;
+  if (n.type === "transaction") return 2.5;
+  if (n.type === "cipher_probe") return 4;
+  return 2;
+}
+
+export default function CorrelationGraph({ onSessionSelect, selectedSessionId, onRegisterRefresh }: Props) {
+  const [graphData, setGraphData] = useState<{ nodes: CorrelationNode[]; links: CorrelationLink[] }>({ nodes: [], links: [] });
+  const [loading, setLoading] = useState(true);
   const fgRef = useRef<any>(null);
 
+  const fetch_ = useCallback(async () => {
+    try {
+      const res = await fetch("/api/graph/correlation?limit=120");
+      if (!res.ok) return;
+      const data = await res.json();
+      setGraphData({
+        nodes: (data.nodes ?? []).map((n: Record<string, unknown>) => ({
+          id:             n.id,
+          type:           n.type,
+          label:          n.label,
+          riskScore:      n.riskScore ?? 0,
+          killChainStage: n.killChainStage ?? 0,
+          hndlFlag:       n.hndlFlag ?? false,
+          attackType:     n.attackType,
+          encSuite:       n.encSuite,
+          isMule:         n.isMule ?? false,
+          threatFlag:     n.threatFlag ?? false,
+          isKnownApt:     n.isKnownApt ?? false,
+          flagged:        n.flagged ?? false,
+          cipherTargeted: n.cipherTargeted,
+        })),
+        links: data.links ?? [],
+      });
+    } catch { /* silent */ }
+    finally { setLoading(false); }
+  }, []);
+
   useEffect(() => {
-    if (fgRef.current) {
-      fgRef.current.d3Force("charge")?.strength(-120);
+    fetch_();
+    const id = setInterval(fetch_, 30_000);
+    return () => clearInterval(id);
+  }, [fetch_]);
+
+  // Register refresh callback for parent (simulate buttons)
+  useEffect(() => {
+    if (onRegisterRefresh) onRegisterRefresh(fetch_);
+  }, [fetch_, onRegisterRefresh]);
+
+  const makeObject = useCallback((node: CorrelationNode) => {
+    const color  = nodeColor(node);
+    const size   = nodeSize(node);
+    const isHndl = node.hndlFlag;
+
+    const mesh = new THREE.Mesh(
+      new THREE.SphereGeometry(size, 16, 16),
+      new THREE.MeshStandardMaterial({
+        color: new THREE.Color(color),
+        emissive: new THREE.Color(color),
+        emissiveIntensity: node.type === "cipher_probe" ? 0.8 : 0.4,
+        metalness: 0.3,
+        roughness: 0.5,
+        transparent: true,
+        opacity: selectedSessionId && node.id !== selectedSessionId ? 0.5 : 1.0,
+      }),
+    );
+
+    // HNDL sessions get a pulsing ring
+    if (isHndl && node.type === "session") {
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(size * 1.6, 0.4, 8, 32),
+        new THREE.MeshBasicMaterial({ color: 0xf97316, transparent: true, opacity: 0.4 }),
+      );
+      const group = new THREE.Group();
+      group.add(mesh);
+      group.add(ring);
+      return group;
     }
-  }, []);
 
-  const getNodeColor = useCallback((node: any) => {
-    const n = node as CorrelationNode;
-    if (n.quantumFlag) return "#a855f7";
-    const base = NODE_COLORS[n.type] || "#94a3b8";
-    return base;
-  }, []);
+    return mesh;
+  }, [selectedSessionId]);
 
-  const getNodeSize = useCallback((node: any) => {
-    const n = node as CorrelationNode;
-    return 4 + (n.riskScore || 0) * 8;
-  }, []);
-
-  const getLinkColor = useCallback((link: any) => {
-    return LINK_COLORS[link.type] || "#ffffff22";
-  }, []);
-
-  const handleClick = useCallback((node: any) => {
-    const n = node as CorrelationNode;
-    if ((n.type === "session" || n.type === "account") && onSessionSelect) {
-      onSessionSelect(n);
+  const handleClick = useCallback((node: CorrelationNode) => {
+    if (!onSessionSelect) return;
+    onSessionSelect(node);
+    if (fgRef.current) {
+      fgRef.current.cameraPosition(
+        { x: (node.x ?? 0) + 60, y: (node.y ?? 0), z: (node.z ?? 0) + 60 },
+        node,
+        800,
+      );
     }
   }, [onSessionSelect]);
 
-  if (!nodes.length) {
+  if (loading) {
     return (
-      <div className="flex items-center justify-center h-full text-slate-500 font-mono text-sm">
-        No correlation data — run seed or simulate attack
+      <div className="w-full h-full flex items-center justify-center">
+        <span className="font-mono text-xs text-cyan-400 animate-pulse">LOADING CORRELATION GRAPH…</span>
       </div>
     );
   }
 
   return (
-    <div className="w-full h-full relative">
-      {/* Legend */}
-      <div className="absolute top-3 left-3 z-10 flex flex-col gap-1 bg-black/60 border border-slate-700 rounded-lg p-2">
-        {Object.entries(NODE_COLORS).map(([type, color]) => (
-          <div key={type} className="flex items-center gap-2 text-xs font-mono">
-            <span className="w-2 h-2 rounded-full inline-block" style={{ background: color }} />
-            <span className="text-slate-400 capitalize">{type.replace("_", " ")}</span>
-          </div>
-        ))}
-        <div className="flex items-center gap-2 text-xs font-mono mt-1 border-t border-slate-700 pt-1">
-          <span className="w-2 h-2 rounded-full inline-block bg-purple-500" />
-          <span className="text-purple-400">Quantum Risk</span>
-        </div>
-      </div>
-
-      <ForceGraph3D
-        ref={fgRef}
-        graphData={{ nodes, links }}
-        backgroundColor="#020617"
-        nodeColor={getNodeColor}
-        nodeVal={getNodeSize}
-        linkColor={getLinkColor}
-        linkWidth={1.5}
-        linkDirectionalParticles={2}
-        linkDirectionalParticleSpeed={0.004}
-        onNodeClick={handleClick}
-        nodeLabel={(n: any) =>
-          `<div style="background:#020617;border:1px solid #475569;padding:6px 10px;border-radius:6px;font-family:monospace;font-size:11px;color:#e2e8f0">
-            <div style="color:${NODE_COLORS[(n as CorrelationNode).type] || '#94a3b8'};font-weight:700">${(n as CorrelationNode).type.toUpperCase().replace("_"," ")}</div>
-            <div>${(n as CorrelationNode).label}</div>
-            ${(n as CorrelationNode).riskScore ? `<div style="color:#ef4444">Risk: ${((n as CorrelationNode).riskScore * 100).toFixed(0)}%</div>` : ""}
-            ${(n as CorrelationNode).quantumFlag ? `<div style="color:#a855f7">⚠ QUANTUM RISK</div>` : ""}
-           </div>`
-        }
-        width={undefined}
-        height={undefined}
-      />
-    </div>
+    <ForceGraph3D
+      ref={fgRef}
+      graphData={graphData}
+      nodeThreeObject={makeObject}
+      onNodeClick={handleClick}
+      nodeLabel={(n: unknown) => {
+        const node = n as CorrelationNode;
+        return `[${node.type.toUpperCase()}] ${node.label} | Risk: ${(node.riskScore * 100).toFixed(0)}%${node.hndlFlag ? " ⚠ HNDL" : ""}`;
+      }}
+      linkColor={() => "rgba(99,118,142,0.25)"}
+      linkWidth={0.4}
+      backgroundColor="#030712"
+      width={undefined}
+      height={undefined}
+    />
   );
 }

@@ -1,17 +1,7 @@
 """
-backend/tasks.py — Celery Background Task Queue
-Role: AI Analyst (Member 1)
-
-Celery tasks run anomaly detection and forensic analysis asynchronously
-so the FastAPI response layer stays non-blocking.
-
-Task pipeline:
-    trigger_anomaly_scan(wallet_address)
-        │
-        ├─► ml_engine.score() → RiskScore
-        ├─► psi_engine.match() → [SignatureMatch]
-        ├─► forensic_agent.analyze() → ForensicReport  [if risk > threshold]
-        └─► audit_logger.log_anomaly()
+backend/tasks.py — QSTE v2 Celery Task Queue
+Banking SOC session analysis pipeline.
+No blockchain/ZK/wallet tasks.
 """
 
 import asyncio
@@ -19,47 +9,38 @@ import logging
 import os
 
 from celery import Celery
-from dotenv import load_dotenv
 
-load_dotenv()
+logger = logging.getLogger("qste.tasks")
 
-logger = logging.getLogger("Third Eye.tasks")
+BROKER_URL  = os.getenv("CELERY_BROKER_URL",  "redis://localhost:6379/0")
+RESULT_URL  = os.getenv("CELERY_RESULT_BACKEND","redis://localhost:6379/1")
 
-CELERY_BROKER = os.getenv("CELERY_BROKER_URL", "redis://localhost:6379/0")
-CELERY_BACKEND = os.getenv("CELERY_RESULT_BACKEND", "redis://localhost:6379/1")
-
-RISK_THRESHOLD_FORENSIC = 0.65   # Only call Gemini if score exceeds this
-RISK_THRESHOLD_SHIELD = 0.90     # Auto-shield flag threshold
-
-# ── Celery App ───────────────────────────────────────────────
-celery_app = Celery(
-    "Third Eye_galaxy",
-    broker=CELERY_BROKER,
-    backend=CELERY_BACKEND,
-)
-
+celery_app = Celery("qste", broker=BROKER_URL, backend=RESULT_URL)
 celery_app.conf.update(
     task_serializer="json",
-    accept_content=["json"],
     result_serializer="json",
+    accept_content=["json"],
     timezone="UTC",
     enable_utc=True,
     task_track_started=True,
-    task_acks_late=True,           # Re-queue on worker crash
-    worker_prefetch_multiplier=1,  # Fair task distribution
+    worker_prefetch_multiplier=1,
     beat_schedule={
-        # Periodic full-graph sweep every 10 minutes
-        "sweep-galaxy-every-10-min": {
-            "task": "tasks.sweep_galaxy",
-            "schedule": 600.0,
+        "sweep-sessions-every-60s": {
+            "task": "tasks.sweep_sessions_task",
+            "schedule": 60.0,
+        },
+        "hndl-sweep-every-300s": {
+            "task": "tasks.hndl_sweep_task",
+            "schedule": 300.0,
         },
     },
 )
 
+RISK_THRESHOLD_FORENSIC = 0.65
 
-# ── Helper: run async functions inside Celery (sync) tasks ───
+
 def run_async(coro):
-    """Bridge async coroutines into Celery's synchronous task context."""
+    """Run an async coroutine synchronously inside a Celery worker."""
     loop = asyncio.new_event_loop()
     try:
         return loop.run_until_complete(coro)
@@ -67,327 +48,108 @@ def run_async(coro):
         loop.close()
 
 
-# ── Task: Analyze a Single Wallet ───────────────────────────
-@celery_app.task(
-    bind=True,
-    name="tasks.analyze_wallet",
-    max_retries=3,
-    default_retry_delay=30,
-    soft_time_limit=120,
-    time_limit=180,
-)
-def analyze_wallet(self, wallet_address: str, tx_history: list[dict] | None = None):
-    """
-    Full anomaly detection pipeline for a single wallet.
-
-    Triggered by:
-    - FastAPI endpoint: POST /api/graph/flag
-    - Periodic sweep: tasks.sweep_galaxy
-    - Real-time ingestor: on new block with suspicious patterns
-
-    Args:
-        wallet_address: 0x... wallet to analyze
-        tx_history:     Optional pre-fetched tx list (avoids duplicate DB call)
-
-    Returns:
-        dict with wallet_address, risk_score, risk_level, and report summary
-    """
-    logger.info("Task analyze_wallet started: %s", wallet_address)
-
-    try:
-        # ── Step 1: ML Scoring ───────────────────────────────
-        from core.ml_engine import MLEngine
-        from core.psi_engine import PSIEngine
-
-        ml  = MLEngine()
-        psi = PSIEngine()
-
-        # Load PSI blacklist from flagged wallets (best-effort, no driver in Celery)
-        # In production: inject driver via app.state or a dedicated DB connection
-        tx_history = tx_history or []
-
-        # ── Step 1: Async ML Scoring (run in sync context via bridge) ─
-        risk_score_obj = run_async(
-            ml.score(
-                wallet_address=wallet_address,
-                tx_history=tx_history,
-                neo4j_driver=None,   # No live driver in Celery — graph features skipped
-            )
-        )
-
-        # ── Step 2: PSI Pattern Matching ─────────────────────
-        related_addrs = list({t.get("to", "") for t in tx_history if t.get("to")})
-        sig_matches = psi.match(wallet_address, tx_history, related_addresses=related_addrs)
-        sig_dicts = [
-            {
-                "id":          m.signature_id,
-                "name":        m.category.value,
-                "description": m.description,
-                "confidence":  m.confidence,
-            }
-            for m in sig_matches
-        ]
-        psi_hints = [
-            f"[{m.category.value.upper()}] {m.description} (conf={m.confidence:.0%})"
-            for m in sig_matches
-        ]
-        combined_hints = risk_score_obj.risk_hints + psi_hints
-
-        # ── Step 3: Audit the detection ──────────────────────
-        from core.audit import audit_logger
-        audit_logger.log_anomaly(
-            wallet=wallet_address,
-            risk_score=risk_score_obj.score,
-            hints=combined_hints,
-        )
-
-
-        result = {
-            "wallet_address":     wallet_address,
-            "risk_score":         risk_score_obj.score,
-            "confidence":         risk_score_obj.confidence,
-            "risk_hints":         combined_hints,
-            "signature_matches":  sig_dicts,
-            "forensic_report":    None,
-        }
-
-        # ── Step 4: Gemini Forensic Analysis (conditional) ───
-        if risk_score_obj.score >= RISK_THRESHOLD_FORENSIC:
-            logger.info(
-                "Risk %.3f >= threshold %.2f — triggering ForensicAgent for %s",
-                risk_score_obj.score, RISK_THRESHOLD_FORENSIC, wallet_address,
-            )
-            from agent.forensic_agent import ForensicAgent
-            agent = ForensicAgent()
-            report = run_async(
-                agent.analyze(
-                    wallet_address=wallet_address,
-                    risk_score=risk_score_obj.score,
-                    confidence=risk_score_obj.confidence,
-                    risk_hints=risk_score_obj.risk_hints,
-                    signature_matches=sig_dicts,
-                    label="unknown",
-                )
-            )
-            result["forensic_report"] = {
-                "risk_level":          report.risk_level,
-                "executive_summary":   report.executive_summary,
-                "threat_narrative":    report.threat_narrative,
-                "recommended_actions": report.recommended_actions,
-                "exploit_categories":  report.exploit_categories,
-            }
-            audit_logger.log_forensic_report(wallet_address, report.executive_summary)
-
-
-        # ── Step 5: Persist results back to Neo4j ─────────────
-        is_flagged = risk_score_obj.score >= 0.75
-        from database import run_query
-        run_async(
-            run_query(
-                """
-                MATCH (w:Wallet {address: $address})
-                SET w.risk_score = $risk_score,
-                    w.flagged = $flagged
-                """,
-                {
-                    "address": wallet_address,
-                    "risk_score": risk_score_obj.score,
-                    "flagged": is_flagged,
-                }
-            )
-        )
-
-        # ── Step 6: Auto-shield flag (very high risk) ─────────
-        if risk_score_obj.score >= RISK_THRESHOLD_SHIELD:
-            logger.warning(
-                "🚨 Auto-shield flag: %s (score=%.3f)",
-                wallet_address,
-                risk_score_obj.score,
-            )
-            # TODO (Member 2): Trigger useShield / Guardian contract call
-            # shield_wallet.delay(wallet_address)
-            result["auto_shield_flagged"] = True
-
-        logger.info("Task analyze_wallet complete: %s → %.3f", wallet_address, risk_score_obj.score)
-        return result
-
-    except Exception as exc:
-        logger.error("Task failed for %s: %s", wallet_address, exc, exc_info=True)
-        raise self.retry(exc=exc)
-
-
-# ── Task: Periodic Full-Galaxy Sweep ────────────────────────
-@celery_app.task(name="tasks.sweep_galaxy")
-def sweep_galaxy():
-    """
-    Scheduled task: fetch all unanalyzed wallet nodes from Neo4j
-    and enqueue analyze_wallet tasks for each.
-
-    TODO (Member 1):
-    - Query Neo4j for wallets where last_analyzed IS NULL or > 1 hour ago
-    - Batch enqueue analyze_wallet tasks
-    - Update Neo4j with sweep timestamp
-    """
-    logger.info("sweep_galaxy task started")
-    from database import run_query
-
-    # Atomic read-and-update to prevent multiple workers from picking up the same wallets
-    cypher = """
-        MATCH (w:Wallet)
-        WHERE w.last_analyzed IS NULL OR w.last_analyzed < datetime() - duration('PT1H')
-        WITH w LIMIT 500
-        SET w.last_analyzed = datetime()
-        RETURN w.address AS address
-    """
-    
-    wallets = run_async(run_query(cypher))
-    
-    for row in wallets:
-        addr = row.get("address")
-        if addr:
-            analyze_wallet.delay(addr)
-            
-    logger.info("sweep_galaxy complete: queued %d wallets for analysis", len(wallets))
-    return {"status": "swept", "wallets_queued": len(wallets)}
-
-
-# ── Task: Shield Activation (Web3 Enforcer handoff) ─────────
-@celery_app.task(name="tasks.shield_wallet")
-def shield_wallet(wallet_address: str):
-    """
-    Emits an event for the Web3 Enforcer (Member 2) to call
-    ThirdEyeGuardian.sol's shield function on-chain.
-
-    TODO (Member 2): Implement contract call via ethers.js / web3.py
-    """
-    logger.info("shield_wallet task triggered for %s", wallet_address)
-    from core.audit import audit_logger
-    audit_logger.log_shield(wallet_address, tx_hash="0x_pending", triggered_by="celery")
-    return {"wallet": wallet_address, "status": "shield_queued"}
-
-
 # ── Task: Analyze Banking Session ────────────────────────────────────────
 @celery_app.task(
-    bind=True, name="tasks.analyze_session",
-    max_retries=3, default_retry_delay=15, soft_time_limit=90, time_limit=120,
+    bind=True, name="tasks.analyze_session_task",
+    max_retries=3, default_retry_delay=15,
+    soft_time_limit=90, time_limit=120,
 )
-def analyze_session(self, session_id: str):
+def analyze_session_task(self, session_id: str):
     """
-    Full SOC pipeline for a banking session node:
-      1. Extract graph-topology features from Neo4j
-      2. Detect kill-chain stage
-      3. Run PSI signature matching
-      4. Call ForensicAgent.analyze_session() if risk >= threshold
-      5. Persist result back to Neo4j session node
-      6. Publish to Redis for SSE streaming
+    Full 7-step forensic pipeline for a UserSession node.
+    Publishes result to Redis channel 'soc:alerts'.
     """
-    logger.info("analyze_session started: %s", session_id)
+    logger.info("analyze_session_task: %s", session_id)
     try:
-        from core.ml_engine import MLEngine
-        from core.psi_engine import match_network_session
+        from database import get_driver
         from agent.forensic_agent import ForensicAgent
-        from database import get_driver, run_query
 
-        ml    = MLEngine()
-        agent = ForensicAgent()
-
-        # Need a live driver — create one inline for the Celery worker context
         driver = get_driver()
-
-        graph_feats   = run_async(ml.extract_graph_features(session_id, driver))
-        kill_chain    = run_async(ml.detect_kill_chain(session_id, driver))
-        sig_matches   = match_network_session(session_id, graph_feats, kill_chain.stage_reached)
-
-        # Composite risk from graph features
-        from core.ml_engine import composite_risk_score
-        risk_score = composite_risk_score(
-            malicious_ip=graph_feats.get("malicious_ip_count", 0),
-            auth_velocity=graph_feats.get("failed_auth_velocity", 0),
-            latency=graph_feats.get("session_to_tx_latency", 0),
-            path_degree=graph_feats.get("path_degree", 0),
-            geo_hop=graph_feats.get("geo_hop_count", 0),
-            tor_flag=graph_feats.get("tor_vpn_flag", 0),
-        )
-
-        result = {
-            "session_id": session_id,
-            "risk_score": round(risk_score, 4),
-            "kill_chain_stage": kill_chain.stage_reached,
-            "stage_label": kill_chain.stage_label,
-            "quantum_flag": kill_chain.quantum_flag,
-            "stage_signals": kill_chain.stage_signals,
-            "signature_matches": sig_matches,
-            "forensic_report": None,
-        }
-
-        # Forensic report if above threshold
-        if risk_score >= RISK_THRESHOLD_FORENSIC:
-            # Fetch account info from Neo4j
-            rows = run_async(run_query(
-                "MATCH (a:BankAccount)-[:OWNS]->(s:UserSession {session_id: $sid}) "
-                "RETURN a.account_id AS acc, a.account_type AS atype, a.kyc_tier AS tier LIMIT 1",
-                {"sid": session_id},
-            ))
-            acc_row    = rows[0] if rows else {}
-            account_id = acc_row.get("acc", "UNKNOWN")
-
-            report = run_async(agent.analyze_session(
-                session_id=session_id,
-                account_id=account_id,
-                risk_score=risk_score,
-                kill_chain_stage=kill_chain.stage_reached,
-                risk_hints=kill_chain.stage_signals,
-                signature_matches=sig_matches,
-                quantum_flag=kill_chain.quantum_flag,
-                account_type=acc_row.get("atype", "savings"),
-                kyc_tier=int(acc_row.get("tier") or 2),
-            ))
-            result["forensic_report"] = report.to_dict()
-
-        # Persist risk score back to session node
-        run_async(run_query(
-            "MATCH (s:UserSession {session_id: $sid}) "
-            "SET s.risk_score = $rs, s.kill_chain_stage = $kc, s.quantum_flag = $qf",
-            {"sid": session_id, "rs": risk_score,
-             "kc": kill_chain.stage_reached, "qf": kill_chain.quantum_flag},
-        ))
+        agent  = ForensicAgent()
+        report = run_async(agent.analyze_session(session_id, driver))
+        result = report.to_dict()
 
         # Publish to Redis for SSE
         try:
-            import redis, json as _json, os
-            r = redis.from_url(os.getenv("CELERY_BROKER_URL", "redis://localhost:6379/0"))
-            r.publish("forensic:alerts", _json.dumps(result))
+            import redis as _redis, json as _json
+            r = _redis.from_url(BROKER_URL)
+            r.publish("soc:alerts", _json.dumps({
+                "session_id":  result["session_id"],
+                "risk_level":  result["risk_level"],
+                "risk_score":  result["risk_score"],
+                "hndl_flag":   result["hndl_flag"],
+                "kill_chain_stage": result["kill_chain_stage"],
+            }))
         except Exception:
-            pass  # Non-critical
+            pass
 
-        logger.info("analyze_session done: %s → %.3f stage=%d", session_id, risk_score, kill_chain.stage_reached)
+        logger.info("analyze_session_task done: %s → %.3f %s",
+                    session_id, result["risk_score"], result["risk_level"])
         return result
 
     except Exception as exc:
-        logger.error("analyze_session failed %s: %s", session_id, exc, exc_info=True)
+        logger.error("analyze_session_task failed [%s]: %s", session_id, exc, exc_info=True)
         raise self.retry(exc=exc)
 
 
-# ── Task: Sweep all banking sessions ────────────────────────────────────
-@celery_app.task(name="tasks.sweep_banking_sessions")
-def sweep_banking_sessions():
-    """Enqueue analyze_session for all unanalyzed/stale UserSession nodes."""
-    from database import run_query
+# ── Task: Sweep unanalyzed sessions ──────────────────────────────────────
+@celery_app.task(name="tasks.sweep_sessions_task")
+def sweep_sessions_task():
+    """Enqueue analyze_session_task for all stale/unanalyzed UserSession nodes."""
+    from database import get_driver, run_query
+
     rows = run_async(run_query(
         "MATCH (s:UserSession) "
-        "WHERE s.risk_score IS NULL OR s.last_analyzed < datetime() - duration('PT5M') "
-        "WITH s LIMIT 200 SET s.last_analyzed = datetime() RETURN s.session_id AS sid"
+        "WHERE s.risk_score IS NULL "
+        "   OR s.last_analyzed < datetime() - duration('PT5M') "
+        "WITH s LIMIT 200 SET s.last_analyzed = datetime() "
+        "RETURN s.session_id AS sid"
     ))
+    count = 0
     for row in rows:
         if row.get("sid"):
-            analyze_session.delay(row["sid"])
-    logger.info("sweep_banking_sessions: queued %d sessions", len(rows))
-    return {"queued": len(rows)}
+            analyze_session_task.delay(row["sid"])
+            count += 1
+    logger.info("sweep_sessions_task: queued %d sessions", count)
+    return {"queued": count}
 
 
-# Update beat schedule
-celery_app.conf.beat_schedule["sweep-banking-sessions-every-60s"] = {
-    "task": "tasks.sweep_banking_sessions",
-    "schedule": 60.0,
-}
+# ── Task: HNDL cipher sweep ───────────────────────────────────────────────
+@celery_app.task(name="tasks.hndl_sweep_task")
+def hndl_sweep_task():
+    """
+    Find all sessions with legacy ciphers where hndl_flag IS NULL (not yet assessed).
+    Run hndl_risk_assessment() inline and update Neo4j.
+    """
+    from database import get_driver, run_query
+    from core.risk_engine import RiskEngine
 
+    risk   = RiskEngine()
+    driver = get_driver()
+
+    rows = run_async(run_query(
+        "MATCH (s:UserSession) "
+        "WHERE s.encryption_suite IN ['RSA-2048','AES-128-CBC','DES-3','TLS/1.0-RSA'] "
+        "  AND s.hndl_flag IS NULL "
+        "WITH s LIMIT 100 RETURN s.session_id AS sid"
+    ))
+
+    count = 0
+    for row in rows:
+        sid = row.get("sid")
+        if not sid:
+            continue
+        try:
+            hndl = run_async(risk.hndl_risk_assessment(sid, driver))
+            run_async(run_query(
+                "MATCH (s:UserSession {session_id:$sid}) "
+                "SET s.hndl_flag=$hf, s.last_analyzed=datetime()",
+                {"sid": sid, "hf": hndl.is_hndl_risk},
+            ))
+            count += 1
+            logger.debug("HNDL assessed [%s]: %s", sid, hndl.risk_level)
+        except Exception as exc:
+            logger.warning("HNDL sweep failed [%s]: %s", sid, exc)
+
+    logger.info("hndl_sweep_task: assessed %d sessions", count)
+    return {"hndl_assessed": count}

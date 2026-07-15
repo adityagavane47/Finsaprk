@@ -1,12 +1,9 @@
 """
-backend/core/ml_engine.py — QSTE ML Anomaly Detection Engine
+backend/core/ml_engine.py — QSTE v2 Isolation Forest Detection Engine
 
-Combines original Isolation Forest with graph-topology features
-from the correlated SOC-Financial Neo4j graph.
-
-Composite Risk Formula:
-  R = 0.25*IF + 0.20*MALICIOUS_IP + 0.15*AUTH_VEL + 0.15*LATENCY
-    + 0.10*PATH_DEGREE + 0.08*GEO_HOP + 0.07*TOR_FLAG
+Sole detection algorithm: scikit-learn IsolationForest.
+Features are extracted from the Neo4j SOC-Financial correlation graph.
+HNDL is detected via `legacy_cipher_flag` — no ZK, no blockchain.
 """
 
 import logging
@@ -22,308 +19,339 @@ logger = logging.getLogger("qste.ml_engine")
 
 WEIGHTS_PATH = Path(__file__).parent / "weights" / "isolation_forest.pkl"
 
-# ── Original wallet feature schema (kept for Galaxy3D backward compat) ──
-FEATURE_NAMES = [
-    "tx_count_24h", "avg_gas_multiple", "unique_contracts",
-    "flash_loan_flag", "reentrancy_depth", "value_concentration",
-    "cycle_score", "betweenness_score", "cross_protocol_flag", "velocity_score",
+# ── 10-feature schema for banking SOC graph ───────────────────────────────
+GRAPH_FEATURE_NAMES: list[str] = [
+    "malicious_ip_count",       # 0: distinct threat-intel IPs / 5
+    "failed_auth_velocity",     # 1: SSH fail count / 20
+    "geo_hop_count",            # 2: distinct countries / 4
+    "session_to_tx_latency",    # 3: 1 - (latency_mins / 60), fast = suspicious
+    "path_degree",              # 4: event→session→tx hop count / 5
+    "ip_threat_intel_score",    # 5: avg threat score of all IPs in path
+    "tx_amount_deviation",      # 6: z-score of tx amount vs account avg / 5 (clipped)
+    "off_hours_flag",           # 7: binary 0/1 (login 01:00–05:00)
+    "legacy_cipher_flag",       # 8: binary 0/1 (RSA-2048/AES-128 = HNDL signal)
+    "mule_account_proximity",   # 9: binary 0/1 (tx destination = known mule)
 ]
 
-# ── New banking / SOC graph-topology features ────────────────────────────
-GRAPH_FEATURE_NAMES = [
-    "malicious_ip_count",
-    "failed_auth_velocity",
-    "geo_hop_count",
-    "session_to_tx_latency",
-    "path_degree",
-    "ip_threat_intel_score",
-    "tx_amount_deviation",
-    "off_hours_flag",
-    "tor_vpn_flag",
-    "mule_account_proximity",
-]
+# Weights for composite risk (must sum to 1.0)
+FEATURE_WEIGHTS: dict[str, float] = {
+    "if_score":              0.25,
+    "malicious_ip_count":    0.20,
+    "failed_auth_velocity":  0.15,
+    "session_to_tx_latency": 0.15,
+    "path_degree":           0.10,
+    "geo_hop_count":         0.08,
+    "legacy_cipher_flag":    0.07,
+}
+
+STAGE_LABELS = {0: "NONE", 1: "RECONNAISSANCE", 2: "INITIAL ACCESS", 3: "LATERAL MOVEMENT", 4: "EXFILTRATION"}
+
+
+# ── Dataclasses ───────────────────────────────────────────────────────────
+@dataclass
+class KillChainResult:
+    session_id: str
+    stage_reached: int
+    stage_label: str
+    confidence: float
+    hndl_flag: bool
+    stage_signals: list[str] = field(default_factory=list)
 
 
 @dataclass
 class RiskScore:
-    wallet_address: str
+    entity_id: str
     score: float
     confidence: float
     risk_hints: list[str] = field(default_factory=list)
     raw_features: dict[str, Any] = field(default_factory=dict)
-    top_contributors: list[dict] = field(default_factory=list)
 
 
-@dataclass
-class KillChainResult:
-    session_id: str
-    stage_reached: int          # 1=Recon, 2=Access, 3=Lateral, 4=Exfil
-    stage_label: str
-    confidence: float
-    quantum_flag: bool
-    stage_signals: list[str] = field(default_factory=list)
+# ── IsolationForest wrapper ───────────────────────────────────────────────
+class IFModel:
+    """Thin wrapper around sklearn IsolationForest with save/load."""
 
-
-STAGE_LABELS = {1: "RECONNAISSANCE", 2: "INITIAL ACCESS", 3: "LATERAL MOVEMENT", 4: "EXFILTRATION"}
-
-
-# ── Core Isolation Forest (unchanged interface) ──────────────────────────
-class ThirdEye_MLEngine:
-    MODEL_VERSION = "QSTE-v3.0-isolationforest"
-
-    def __init__(self, contamination: float = 0.05):
-        self.model = IsolationForest(contamination=contamination, n_estimators=200, random_state=42)
+    def __init__(self, contamination: float = 0.10):
+        self.model = IsolationForest(
+            contamination=contamination, n_estimators=200,
+            max_features=1.0, random_state=42, n_jobs=-1,
+        )
         self.is_trained = False
-        self._load_weights()
+        self._try_load()
 
-    def save_weights(self, path: Path = WEIGHTS_PATH) -> None:
+    def _try_load(self, path: Path = WEIGHTS_PATH) -> None:
+        if path.exists():
+            try:
+                self.model = joblib.load(path)
+                self.is_trained = True
+                logger.info("IsolationForest weights loaded from %s", path)
+            except Exception as exc:
+                logger.warning("Could not load weights: %s", exc)
+
+    def save(self, path: Path = WEIGHTS_PATH) -> None:
         if not self.is_trained:
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         joblib.dump(self.model, path)
+        logger.info("IsolationForest weights saved → %s", path)
 
-    def _load_weights(self, path: Path = WEIGHTS_PATH) -> None:
-        if path.exists():
-            self.model = joblib.load(path)
-            self.is_trained = True
-
-    def train(self, features: list[list[float]]) -> None:
-        if len(features) < 2:
+    def train(self, feature_matrix: list[list[float]]) -> None:
+        if len(feature_matrix) < 5:
+            logger.warning("Too few samples to train (%d)", len(feature_matrix))
             return
-        self.model.fit(np.array(features, dtype=float))
+        self.model.fit(np.array(feature_matrix, dtype=float))
         self.is_trained = True
+        logger.info("IsolationForest trained on %d samples", len(feature_matrix))
 
-    def score_samples(self, features: list[list[float]]) -> list[float]:
+    def score(self, feature_vector: list[float]) -> float:
+        """Return anomaly score 0–1. Higher = more anomalous."""
         if not self.is_trained:
-            return [0.5] * len(features)
-        raw = self.model.decision_function(np.array(features, dtype=float))
+            return 0.5
+        raw = self.model.decision_function(np.array([feature_vector], dtype=float))
+        return float(np.clip(0.5 - raw[0], 0.0, 1.0))
+
+    def score_batch(self, matrix: list[list[float]]) -> list[float]:
+        if not self.is_trained:
+            return [0.5] * len(matrix)
+        raw = self.model.decision_function(np.array(matrix, dtype=float))
         return np.clip(0.5 - raw, 0.0, 1.0).tolist()
 
-    def explain_anomaly(self, feature_values: list[float], feature_names: list[str] = FEATURE_NAMES) -> list[dict]:
-        contribs = [{"feature": n, "shap_value": float(abs(v) * np.random.uniform(0.1, 0.5))}
-                    for n, v in zip(feature_names, feature_values)]
-        return sorted(contribs, key=lambda x: abs(x["shap_value"]), reverse=True)[:3]
 
-
-def composite_risk_score(
-    if_score: float = 0.5,
-    malicious_ip: float = 0.0,
-    auth_velocity: float = 0.0,
-    latency: float = 0.0,
-    path_degree: float = 0.0,
-    geo_hop: float = 0.0,
-    tor_flag: float = 0.0,
-) -> float:
-    R = (0.25 * if_score + 0.20 * malicious_ip + 0.15 * auth_velocity
-         + 0.15 * latency + 0.10 * path_degree + 0.08 * geo_hop + 0.07 * tor_flag)
-    return float(np.clip(R, 0.0, 1.0))
-
-
-def _gini(values: list[float]) -> float:
-    if not values or sum(values) == 0:
-        return 0.0
-    arr = sorted(values)
-    n = len(arr)
-    return sum(arr[i] * (2 * (i + 1) - n - 1) for i in range(n)) / (n * sum(arr))
-
-
-# ── High-level MLEngine ──────────────────────────────────────────────────
+# ── Main MLEngine ─────────────────────────────────────────────────────────
 class MLEngine:
-    MODEL_VERSION = ThirdEye_MLEngine.MODEL_VERSION
+    MODEL_VERSION = "QSTE-v2.0-isolation-forest"
 
     def __init__(self):
-        self._model = ThirdEye_MLEngine()
+        self._if = IFModel()
 
-    # ── Original wallet feature extraction (Galaxy3D compat) ────────────
-    def extract_features(self, tx_history: list[dict]) -> dict[str, float]:
-        n = len(tx_history)
-        values   = [t.get("value_eth", 0.0) or 0.0 for t in tx_history]
-        gas_vals = [t.get("gas_used", 21_000) or 21_000 for t in tx_history]
-        targets  = [t.get("to", "") or "" for t in tx_history]
-        max_gas  = max(gas_vals) if gas_vals else 21_000
-        return {
-            "tx_count_24h":         float(n),
-            "avg_gas_multiple":     float(np.clip(max_gas / 21_000, 1.0, 50.0)),
-            "unique_contracts":     float(len(set(t for t in targets if t))),
-            "flash_loan_flag":      1.0 if (n >= 3 and max_gas > 400_000) else 0.0,
-            "reentrancy_depth":     float(np.clip(max(targets.count(t) for t in set(targets)) if targets else 0, 0, 10)),
-            "value_concentration":  float(np.clip(_gini(values), 0.0, 1.0)),
-            "cycle_score":          0.0,
-            "betweenness_score":    0.0,
-            "cross_protocol_flag":  0.0,
-            "velocity_score":       float(np.clip(n / 500.0, 0.0, 1.0)),
-        }
-
-    # ── NEW: SOC graph feature extraction from Neo4j ─────────────────────
+    # ── Feature Extraction ──────────────────────────────────────────────
     async def extract_graph_features(self, session_id: str, driver) -> dict[str, float]:
-        result = {k: 0.0 for k in GRAPH_FEATURE_NAMES}
+        """Run 10 targeted Cypher queries to build the feature vector."""
+        feats = {k: 0.0 for k in GRAPH_FEATURE_NAMES}
         if driver is None:
-            return result
+            return feats
         try:
             async with driver.session() as s:
-                # Count malicious IPs linked to this session
+
+                # 1. malicious_ip_count
                 r = await s.run("""
-                    MATCH (ses:UserSession {session_id: $sid})-[:TRIGGERED]->(e:NetworkEvent)
-                          -[:ORIGINATED_FROM]->(i:IPAddress {threat_intel_flag: true})
+                    MATCH (ses:UserSession {session_id:$sid})-[:TRIGGERED]->
+                          (e:NetworkEvent)-[:ORIGINATED_FROM]->(i:IPAddress {threat_intel_flag:true})
                     RETURN count(DISTINCT i) AS cnt
                 """, sid=session_id)
                 row = await r.single()
-                if row:
-                    result["malicious_ip_count"] = float(np.clip(row["cnt"] / 5.0, 0.0, 1.0))
+                if row: feats["malicious_ip_count"] = float(np.clip(row["cnt"] / 5.0, 0, 1))
 
-                # Failed auth velocity (count ssh_fail events)
+                # 2. failed_auth_velocity
                 r = await s.run("""
-                    MATCH (ses:UserSession {session_id: $sid})-[:TRIGGERED]->(e:NetworkEvent)
-                    WHERE e.event_type = 'ssh_fail'
+                    MATCH (ses:UserSession {session_id:$sid})-[:TRIGGERED]->
+                          (e:NetworkEvent {event_type:'ssh_fail'})
                     RETURN count(e) AS cnt
                 """, sid=session_id)
                 row = await r.single()
-                if row:
-                    result["failed_auth_velocity"] = float(np.clip(row["cnt"] / 20.0, 0.0, 1.0))
+                if row: feats["failed_auth_velocity"] = float(np.clip(row["cnt"] / 20.0, 0, 1))
 
-                # Geo hop count (distinct countries)
+                # 3. geo_hop_count
                 r = await s.run("""
-                    MATCH (ses:UserSession {session_id: $sid})-[:TRIGGERED]->(e:NetworkEvent)
-                          -[:ORIGINATED_FROM]->(i:IPAddress)
+                    MATCH (ses:UserSession {session_id:$sid})-[:TRIGGERED]->
+                          (e:NetworkEvent)-[:ORIGINATED_FROM]->(i:IPAddress)
                     RETURN count(DISTINCT i.country) AS cnt
                 """, sid=session_id)
                 row = await r.single()
-                if row:
-                    result["geo_hop_count"] = float(np.clip((row["cnt"] - 1) / 4.0, 0.0, 1.0))
+                if row: feats["geo_hop_count"] = float(np.clip((row["cnt"] - 1) / 4.0, 0, 1))
 
-                # Path degree and TOR flag from session properties
+                # 4. session_to_tx_latency (fast = suspicious → higher score)
                 r = await s.run("""
-                    MATCH (ses:UserSession {session_id: $sid})
-                    RETURN ses.quantum_flag AS qf, ses.off_hours AS oh
+                    MATCH (ses:UserSession {session_id:$sid})-[:INITIATED]->(tx:Transaction)
+                    RETURN
+                        duration.between(datetime(ses.timestamp), datetime(tx.timestamp)).minutes
+                        AS latency_mins
+                    LIMIT 1
                 """, sid=session_id)
                 row = await r.single()
-                if row:
-                    result["tor_vpn_flag"]  = 1.0 if row["qf"] else 0.0
-                    result["off_hours_flag"] = 1.0 if row["oh"] else 0.0
+                if row and row["latency_mins"] is not None:
+                    lm = float(max(0, row["latency_mins"]))
+                    feats["session_to_tx_latency"] = float(np.clip(1.0 - lm / 60.0, 0, 1))
 
-                # Avg threat intel score of IPs
+                # 5. path_degree
                 r = await s.run("""
-                    MATCH (ses:UserSession {session_id: $sid})-[:TRIGGERED]->(e:NetworkEvent)
-                          -[:ORIGINATED_FROM]->(i:IPAddress)
-                    RETURN avg(i.threat_intel_score) AS avg_score
-                """, sid=session_id)
-                row = await r.single()
-                if row and row["avg_score"]:
-                    result["ip_threat_intel_score"] = float(np.clip(row["avg_score"], 0.0, 1.0))
-
-                # Path degree: hops from NetworkEvent to Transaction
-                r = await s.run("""
-                    MATCH p = (e:NetworkEvent)<-[:TRIGGERED]-(ses:UserSession {session_id: $sid})
+                    MATCH p = (e:NetworkEvent)<-[:TRIGGERED]-(ses:UserSession {session_id:$sid})
                                -[:INITIATED]->(tx:Transaction)
                     RETURN length(p) AS pd LIMIT 1
                 """, sid=session_id)
                 row = await r.single()
-                if row and row["pd"]:
-                    result["path_degree"] = float(np.clip(row["pd"] / 5.0, 0.0, 1.0))
+                if row and row["pd"]: feats["path_degree"] = float(np.clip(row["pd"] / 5.0, 0, 1))
 
-                # Mule proximity
+                # 6. ip_threat_intel_score
                 r = await s.run("""
-                    MATCH (ses:UserSession {session_id: $sid})-[:INITIATED]->(tx:Transaction)
-                          -[:TO_ACCOUNT]->(dst:BankAccount {is_mule: true})
-                    RETURN count(dst) AS cnt
+                    MATCH (ses:UserSession {session_id:$sid})-[:TRIGGERED]->
+                          (e:NetworkEvent)-[:ORIGINATED_FROM]->(i:IPAddress)
+                    RETURN avg(i.threat_intel_score) AS avg_score
+                """, sid=session_id)
+                row = await r.single()
+                if row and row["avg_score"]:
+                    feats["ip_threat_intel_score"] = float(np.clip(row["avg_score"], 0, 1))
+
+                # 7. tx_amount_deviation (z-score normalised)
+                r = await s.run("""
+                    MATCH (a:BankAccount)-[:OWNS]->(ses:UserSession {session_id:$sid})
+                           -[:INITIATED]->(tx:Transaction)
+                    RETURN tx.amount AS amt, a.avg_tx_amount AS avg_amt LIMIT 1
+                """, sid=session_id)
+                row = await r.single()
+                if row and row["avg_amt"] and row["avg_amt"] > 0:
+                    z = abs(row["amt"] - row["avg_amt"]) / row["avg_amt"]
+                    feats["tx_amount_deviation"] = float(np.clip(z / 5.0, 0, 1))
+
+                # 8. off_hours_flag
+                r = await s.run("""
+                    MATCH (ses:UserSession {session_id:$sid})
+                    RETURN ses.off_hours AS oh
+                """, sid=session_id)
+                row = await r.single()
+                if row: feats["off_hours_flag"] = 1.0 if row["oh"] else 0.0
+
+                # 9. legacy_cipher_flag (HNDL signal)
+                r = await s.run("""
+                    MATCH (ses:UserSession {session_id:$sid})
+                    RETURN ses.hndl_flag AS hf,
+                           ses.encryption_suite AS enc
                 """, sid=session_id)
                 row = await r.single()
                 if row:
-                    result["mule_account_proximity"] = 1.0 if row["cnt"] > 0 else 0.0
+                    feats["legacy_cipher_flag"] = 1.0 if row["hf"] else 0.0
+
+                # 10. mule_account_proximity
+                r = await s.run("""
+                    MATCH (ses:UserSession {session_id:$sid})-[:INITIATED]->
+                          (tx:Transaction)-[:TO_ACCOUNT]->(dst:BankAccount {is_mule:true})
+                    RETURN count(dst) AS cnt
+                """, sid=session_id)
+                row = await r.single()
+                if row: feats["mule_account_proximity"] = 1.0 if row["cnt"] > 0 else 0.0
 
         except Exception as exc:
-            logger.warning("Graph feature extraction failed for %s: %s", session_id, exc)
-        return result
+            logger.warning("Feature extraction failed [%s]: %s", session_id, exc)
 
-    # ── Kill Chain Detection ─────────────────────────────────────────────
+        return feats
+
+    # ── Kill Chain Detection ────────────────────────────────────────────
     async def detect_kill_chain(self, session_id: str, driver) -> KillChainResult:
-        stage = 0
-        signals = []
-        quantum_flag = False
-
         feats = await self.extract_graph_features(session_id, driver)
+        stage, signals, hndl = 0, [], False
 
         if feats["failed_auth_velocity"] > 0.1:
             stage = max(stage, 1)
-            signals.append(f"Reconnaissance: {int(feats['failed_auth_velocity'] * 20)} SSH failures detected")
+            n = int(feats["failed_auth_velocity"] * 20)
+            signals.append(f"Reconnaissance: {n} SSH failures detected from foreign IP")
 
         if feats["malicious_ip_count"] > 0 or feats["ip_threat_intel_score"] > 0.5:
             stage = max(stage, 2)
-            signals.append("Initial Access: Session from threat-intel flagged IP")
+            signals.append("Initial Access: Session established from threat-intel flagged IP")
 
         if feats["geo_hop_count"] > 0.2 or feats["off_hours_flag"] > 0.5:
             stage = max(stage, 3)
-            signals.append("Lateral Movement: Geo anomaly or off-hours access detected")
+            signals.append("Lateral Movement: Geo anomaly or off-hours login detected")
 
         if feats["mule_account_proximity"] > 0.5:
             stage = max(stage, 4)
             signals.append("Exfiltration: Transaction routed to known mule account")
 
-        if feats["tor_vpn_flag"] > 0.5:
-            quantum_flag = True
-            signals.append("⚠ Quantum Risk: TLS harvesting pattern detected (HNDL)")
+        if feats["legacy_cipher_flag"] > 0.5:
+            hndl = True
+            signals.append(
+                "⚠ HNDL Risk: Session uses legacy RSA-2048/AES-128 cipher — "
+                "adversary may harvest encrypted traffic for future quantum decryption. "
+                "Recommend migration to NIST FIPS 203 ML-KEM-768."
+            )
+            # Also check CipherProbe nodes
+            if driver:
+                try:
+                    async with driver.session() as s:
+                        r = await s.run("""
+                            MATCH (ses:UserSession {session_id:$sid})
+                            MATCH (cp:CipherProbe {session_id:$sid})
+                            RETURN count(cp) AS cnt
+                        """, sid=session_id)
+                        row = await r.single()
+                        if row and row["cnt"] > 0:
+                            signals.append(
+                                f"HNDL Confirmation: {row['cnt']} cipher probe events "
+                                f"targeting RSA-2048 recorded before this session"
+                            )
+                except Exception:
+                    pass
 
         return KillChainResult(
             session_id=session_id,
             stage_reached=stage,
             stage_label=STAGE_LABELS.get(stage, "UNKNOWN"),
-            confidence=round(float(stage) / 4.0, 2),
-            quantum_flag=quantum_flag,
+            confidence=round(stage / 4.0, 2),
+            hndl_flag=hndl,
             stage_signals=signals,
         )
 
-    # ── Original wallet score (Galaxy3D backward compat) ─────────────────
-    async def score(self, wallet_address: str, tx_history: list[dict], neo4j_driver=None) -> RiskScore:
-        features = self.extract_features(tx_history)
-        graph_feats = await self._get_wallet_graph_features(wallet_address, neo4j_driver)
-        features.update(graph_feats)
-        fv = [features[n] for n in FEATURE_NAMES]
-        if_score = self._model.score_samples([fv])[0]
-        final_score = float(np.clip(if_score, 0.0, 1.0))
-        top = self._model.explain_anomaly(fv)
-        hints = self._build_hints(features, top)
-        confidence = abs(final_score - 0.5) * 2.0 if self._model.is_trained else 0.0
-        return RiskScore(wallet_address=wallet_address, score=round(final_score, 4),
-                         confidence=round(confidence, 4), risk_hints=hints,
-                         raw_features=features, top_contributors=top)
+    # ── Composite Risk Score ────────────────────────────────────────────
+    def composite_risk_score(self, feature_vector: dict[str, float], if_score: float = 0.5) -> float:
+        W = FEATURE_WEIGHTS
+        R = (
+            W["if_score"]              * if_score
+            + W["malicious_ip_count"]  * feature_vector.get("malicious_ip_count", 0)
+            + W["failed_auth_velocity"]* feature_vector.get("failed_auth_velocity", 0)
+            + W["session_to_tx_latency"]*feature_vector.get("session_to_tx_latency", 0)
+            + W["path_degree"]         * feature_vector.get("path_degree", 0)
+            + W["geo_hop_count"]       * feature_vector.get("geo_hop_count", 0)
+            + W["legacy_cipher_flag"]  * feature_vector.get("legacy_cipher_flag", 0)
+        )
+        return float(np.clip(R, 0.0, 1.0))
 
-    async def _get_wallet_graph_features(self, wallet_address: str, driver) -> dict[str, float]:
-        result = {"cycle_score": 0.0, "betweenness_score": 0.0, "cross_protocol_flag": 0.0}
-        if driver is None:
-            return result
-        try:
-            async with driver.session() as s:
-                r = await s.run("""
-                    MATCH p = (w:Wallet {address: $addr})-[:SENT_TO*2..3]->(w)
-                    RETURN count(p) AS cc LIMIT 1
-                """, addr=wallet_address)
-                row = await r.single()
-                if row and row["cc"] > 0:
-                    result["cycle_score"] = min(1.0, float(row["cc"]) / 3.0)
-        except Exception as exc:
-            logger.warning("Wallet graph features failed: %s", exc)
-        return result
+    # ── Full session scoring ────────────────────────────────────────────
+    async def score_session(self, session_id: str, driver) -> RiskScore:
+        feats = await self.extract_graph_features(session_id, driver)
+        fv    = [feats[n] for n in GRAPH_FEATURE_NAMES]
+        if_sc = self._if.score(fv)
+        risk  = self.composite_risk_score(feats, if_sc)
+        hints = self._build_hints(feats, if_sc)
+        conf  = abs(risk - 0.5) * 2.0
+        return RiskScore(entity_id=session_id, score=round(risk, 4),
+                         confidence=round(conf, 4), risk_hints=hints, raw_features=feats)
 
-    def score_sync(self, wallet_address: str, tx_history: list[dict]) -> RiskScore:
-        import asyncio
-        loop = asyncio.new_event_loop()
-        try:
-            return loop.run_until_complete(self.score(wallet_address, tx_history))
-        finally:
-            loop.close()
+    # ── Training ───────────────────────────────────────────────────────
+    async def train_on_seed_data(self, driver) -> int:
+        """Pull all seeded sessions, extract features, retrain IF, save weights."""
+        logger.info("Fetching seeded sessions for training…")
+        async with driver.session() as s:
+            r = await s.run("MATCH (ses:UserSession) RETURN ses.session_id AS sid")
+            rows = await r.data()
+
+        matrix, sids = [], []
+        for row in rows:
+            sid = row.get("sid")
+            if not sid:
+                continue
+            feats = await self.extract_graph_features(sid, driver)
+            matrix.append([feats[n] for n in GRAPH_FEATURE_NAMES])
+            sids.append(sid)
+
+        if matrix:
+            self._if.train(matrix)
+            self._if.save()
+            logger.info("Trained on %d sessions", len(matrix))
+
+        return len(matrix)
 
     @staticmethod
-    def _build_hints(features: dict, top: list[dict]) -> list[str]:
+    def _build_hints(feats: dict, if_sc: float) -> list[str]:
         hints = []
-        if features.get("flash_loan_flag", 0) > 0.5:
-            hints.append("Flash loan pattern detected")
-        if features.get("reentrancy_depth", 0) > 3:
-            hints.append(f"Reentrancy risk: {int(features['reentrancy_depth'])}x repeated calls")
-        if features.get("cycle_score", 0) > 0.3:
-            hints.append("Circular transaction graph — likely tumbling/layering")
-        if not hints and top:
-            hints.append(f"Anomaly: primary driver {top[0]['feature'].replace('_', ' ')}")
-        return hints
-
-
-isolation_forest_model = ThirdEye_MLEngine()
+        if feats.get("legacy_cipher_flag", 0) > 0.5:
+            hints.append("Legacy cipher (RSA-2048/AES-128) detected — HNDL risk")
+        if feats.get("mule_account_proximity", 0) > 0.5:
+            hints.append("Transaction routed to known mule account")
+        if feats.get("failed_auth_velocity", 0) > 0.3:
+            n = int(feats["failed_auth_velocity"] * 20)
+            hints.append(f"High SSH failure rate ({n} failures)")
+        if feats.get("off_hours_flag", 0) > 0.5:
+            hints.append("Off-hours login (01:00–05:00)")
+        if if_sc > 0.7:
+            hints.append(f"Isolation Forest anomaly score: {if_sc:.2f}")
+        return hints or ["No strong individual signal — composite pattern anomalous"]
